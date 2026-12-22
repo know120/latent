@@ -9,7 +9,16 @@
     "core:default",
     "allow-get-config",
     "allow-save-config",
-    "allow-check-api-key",
-    "allow-send-to-ai"
+    "allow-load-sessions",
+    "allow-save-sessions",
+    "allow-get-runtime-info",
+    "allow-set-always-on-top",
+    "allow-stream-ai",
+    "allow-cancel-ai-stream",
+    "allow-get-audio-sources",
+    "allow-start-audio-capture",
+    "allow-stop-audio-channel",
+    "allow-stop-audio-capture",
+    "allow-capture-screen"
   ]
 }

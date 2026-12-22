@@ -12,15 +12,17 @@
   "app": {
     "windows": [
       {
-        "title": "Latent",
-        "width": 800,
-        "height": 600,
+        "title": "Latent — Meeting Assistant",
+        "width": 960,
+        "height": 680,
+        "minWidth": 420,
+        "minHeight": 420,
         "resizable": true,
         "fullscreen": false
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost"
     }
   },
   "bundle": {

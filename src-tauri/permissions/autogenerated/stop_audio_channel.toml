@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-stop-audio-channel"
+description = "Enables the stop_audio_channel command without any pre-configured scope."
+commands.allow = ["stop_audio_channel"]
+
+[[permission]]
+identifier = "deny-stop-audio-channel"
+description = "Denies the stop_audio_channel command without any pre-configured scope."
+commands.deny = ["stop_audio_channel"]
