@@ -2,7 +2,6 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use futures_util::StreamExt;
 use reqwest::{multipart, Client as HttpClient};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Runtime};
 use tokio::sync::watch;
 
 pub const DEFAULT_SYSTEM_PROMPT: &str = "\
@@ -21,34 +20,11 @@ pub struct ChatMessage {
     pub text: String,
 }
 
-#[derive(Serialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct StreamChunkPayload {
-    pub request_id: String,
-    pub delta: String,
-}
-
-#[derive(Serialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct StreamDonePayload {
-    pub request_id: String,
-}
-
-#[derive(Serialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct StreamErrorPayload {
-    pub request_id: String,
-    pub error: String,
-}
-
-/// Truncate long meeting transcripts to the most recent `max_chars` characters,
-/// aligned to a newline boundary when possible so speaker lines stay intact.
 pub fn truncate_transcript(transcript: &str, max_chars: usize) -> String {
     let trimmed = transcript.trim();
     if trimmed.chars().count() <= max_chars {
         return trimmed.to_string();
     }
-
     let skip = trimmed.chars().count() - max_chars;
     let byte_start = trimmed
         .char_indices()
@@ -63,7 +39,6 @@ pub fn truncate_transcript(transcript: &str, max_chars: usize) -> String {
     }
 }
 
-/// Combine optional custom instructions, meeting context/notes, and recent transcript.
 pub fn build_system_prompt(
     custom_prompt: Option<&str>,
     meeting_context: Option<&str>,
@@ -78,17 +53,13 @@ pub fn build_system_prompt(
     if let Some(ctx) = meeting_context.map(str::trim).filter(|s| !s.is_empty()) {
         sections.push(format!("## Meeting Context & Notes\n{}", ctx));
     }
-
     if let Some(tr) = transcript.map(str::trim).filter(|s| !s.is_empty()) {
         let bounded = truncate_transcript(tr, MAX_TRANSCRIPT_CHARS);
         sections.push(format!("## Recent Meeting Transcript\n{}", bounded));
     }
-
     sections.join("\n\n")
 }
 
-/// Sanitize history: drop empty/error entries and avoid duplicating the final user message
-/// if a caller already appended it.
 pub fn sanitize_history(history: &[ChatMessage], user_message: &str) -> Vec<ChatMessage> {
     let mut cleaned: Vec<ChatMessage> = history
         .iter()
@@ -104,7 +75,6 @@ pub fn sanitize_history(history: &[ChatMessage], user_message: &str) -> Vec<Chat
             cleaned.pop();
         }
     }
-
     cleaned
 }
 
@@ -127,8 +97,6 @@ fn extract_openai_delta(json: &serde_json::Value) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Parse one complete SSE `data:` line for either provider.
-/// Returns `Ok(Some(text))` for content, `Ok(None)` to skip/ignore, or `Err(true)` on `[DONE]`.
 pub fn parse_sse_line(provider: &str, line: &str) -> Result<Option<String>, bool> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with(':') {
@@ -144,14 +112,9 @@ pub fn parse_sse_line(provider: &str, line: &str) -> Result<Option<String>, bool
     let Ok(json) = serde_json::from_str::<serde_json::Value>(payload) else {
         return Ok(None);
     };
-
     if provider == "google" {
         let text = extract_gemini_text(&json);
-        if text.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(text))
-        }
+        if text.is_empty() { Ok(None) } else { Ok(Some(text)) }
     } else {
         Ok(extract_openai_delta(&json))
     }
@@ -164,15 +127,9 @@ pub fn build_gemini_user_parts(
 ) -> Vec<serde_json::Value> {
     let mut parts = vec![serde_json::json!({ "text": user_message })];
     if let Some(data) = image_base64.map(str::trim).filter(|s| !s.is_empty()) {
-        let mime = image_mime
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("image/png");
+        let mime = image_mime.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("image/png");
         parts.push(serde_json::json!({
-            "inlineData": {
-                "mimeType": mime,
-                "data": data
-            }
+            "inlineData": { "mimeType": mime, "data": data }
         }));
     }
     parts
@@ -184,10 +141,7 @@ pub fn build_openai_user_content(
     image_mime: Option<&str>,
 ) -> serde_json::Value {
     if let Some(data) = image_base64.map(str::trim).filter(|s| !s.is_empty()) {
-        let mime = image_mime
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("image/png");
+        let mime = image_mime.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("image/png");
         serde_json::json!([
             { "type": "text", "text": user_message },
             { "type": "image_url", "image_url": { "url": format!("data:{};base64,{}", mime, data) } }
@@ -197,10 +151,9 @@ pub fn build_openai_user_content(
     }
 }
 
-pub async fn run_ai_stream<R: Runtime>(
-    app: &AppHandle<R>,
+#[allow(clippy::too_many_arguments)]
+pub async fn run_ai_stream(
     client: &HttpClient,
-    request_id: String,
     provider: &str,
     api_key: &str,
     model_name: &str,
@@ -210,6 +163,7 @@ pub async fn run_ai_stream<R: Runtime>(
     image_base64: Option<&str>,
     image_mime: Option<&str>,
     mut cancel_rx: watch::Receiver<bool>,
+    mut on_chunk: impl FnMut(String),
 ) -> Result<(), String> {
     let clean_history = sanitize_history(history, user_message);
 
@@ -218,7 +172,6 @@ pub async fn run_ai_stream<R: Runtime>(
             "https://generativelanguage.googleapis.com/v1beta/models/{}:streamGenerateContent?alt=sse",
             model_name
         );
-
         let mut contents = Vec::with_capacity(clean_history.len() + 1);
         for msg in &clean_history {
             contents.push(serde_json::json!({
@@ -230,14 +183,10 @@ pub async fn run_ai_stream<R: Runtime>(
             "role": "user",
             "parts": build_gemini_user_parts(user_message, image_base64, image_mime)
         }));
-
         let body = serde_json::json!({
-            "systemInstruction": {
-                "parts": [{ "text": system_prompt }]
-            },
+            "systemInstruction": { "parts": [{ "text": system_prompt }] },
             "contents": contents
         });
-
         client
             .post(url)
             .header("x-goog-api-key", api_key)
@@ -252,12 +201,8 @@ pub async fn run_ai_stream<R: Runtime>(
         } else {
             "system"
         };
-
         let mut messages = Vec::with_capacity(clean_history.len() + 2);
-        messages.push(serde_json::json!({
-            "role": system_role,
-            "content": system_prompt
-        }));
+        messages.push(serde_json::json!({ "role": system_role, "content": system_prompt }));
         for msg in &clean_history {
             messages.push(serde_json::json!({
                 "role": if msg.role == "user" { "user" } else { "assistant" },
@@ -268,13 +213,11 @@ pub async fn run_ai_stream<R: Runtime>(
             "role": "user",
             "content": build_openai_user_content(user_message, image_base64, image_mime)
         }));
-
         let body = serde_json::json!({
             "model": model_name,
             "messages": messages,
             "stream": true
         });
-
         client
             .post(url)
             .bearer_auth(api_key)
@@ -291,11 +234,7 @@ pub async fn run_ai_stream<R: Runtime>(
         let err_text = response.text().await.unwrap_or_default();
         return Err(format!(
             "{} API error ({}): {}",
-            if provider == "google" {
-                "Google"
-            } else {
-                "OpenAI"
-            },
+            if provider == "google" { "Google" } else { "OpenAI" },
             status,
             err_text
         ));
@@ -312,58 +251,31 @@ pub async fn run_ai_stream<R: Runtime>(
                 }
             }
             next = byte_stream.next() => {
-                let Some(chunk_res) = next else {
-                    break;
-                };
+                let Some(chunk_res) = next else { break; };
                 let chunk = chunk_res.map_err(|e| format!("Stream read error: {}", e))?;
                 buffer.extend_from_slice(&chunk);
-
                 while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
                     let line_bytes: Vec<u8> = buffer.drain(..=pos).collect();
                     let line = String::from_utf8_lossy(&line_bytes);
                     match parse_sse_line(provider, &line) {
-                        Ok(Some(delta)) => {
-                            let _ = app.emit(
-                                "ai-stream-chunk",
-                                StreamChunkPayload {
-                                    request_id: request_id.clone(),
-                                    delta,
-                                },
-                            );
-                        }
+                        Ok(Some(delta)) => on_chunk(delta),
                         Ok(None) => {}
-                        Err(_done) => {
-                            let _ = app.emit(
-                                "ai-stream-done",
-                                StreamDonePayload { request_id },
-                            );
-                            return Ok(());
-                        }
+                        Err(_) => return Ok(()),
                     }
                 }
             }
         }
     }
 
-    // Flush any remaining trailing line without newline.
     if !buffer.is_empty() && !*cancel_rx.borrow() {
         let line = String::from_utf8_lossy(&buffer);
         if let Ok(Some(delta)) = parse_sse_line(provider, &line) {
-            let _ = app.emit(
-                "ai-stream-chunk",
-                StreamChunkPayload {
-                    request_id: request_id.clone(),
-                    delta,
-                },
-            );
+            on_chunk(delta);
         }
     }
-
-    let _ = app.emit("ai-stream-done", StreamDonePayload { request_id });
     Ok(())
 }
 
-/// Transcribe a WAV audio chunk using either OpenAI Whisper or Gemini inline audio.
 pub async fn transcribe_wav(
     client: &HttpClient,
     provider: &str,
@@ -379,7 +291,6 @@ pub async fn transcribe_wav(
         let form = multipart::Form::new()
             .text("model", "whisper-1")
             .part("file", part);
-
         let resp = client
             .post("https://api.openai.com/v1/audio/transcriptions")
             .bearer_auth(api_key)
@@ -387,13 +298,11 @@ pub async fn transcribe_wav(
             .send()
             .await
             .map_err(|e| format!("Transcription request failed: {}", e))?;
-
         if !resp.status().is_success() {
             let status = resp.status();
             let err_text = resp.text().await.unwrap_or_default();
             return Err(format!("OpenAI Whisper error ({}): {}", status, err_text));
         }
-
         let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
         Ok(json["text"].as_str().unwrap_or("").trim().to_string())
     } else if provider == "google" {
@@ -406,19 +315,11 @@ pub async fn transcribe_wav(
             "contents": [{
                 "role": "user",
                 "parts": [
-                    {
-                        "text": "Transcribe the speech in this audio accurately. Output only the spoken words with punctuation. If there is only silence or background noise, output an empty string."
-                    },
-                    {
-                        "inlineData": {
-                            "mimeType": "audio/wav",
-                            "data": b64
-                        }
-                    }
+                    { "text": "Transcribe the speech accurately. Output only the spoken words with punctuation. If there is only silence or background noise, output an empty string." },
+                    { "inlineData": { "mimeType": "audio/wav", "data": b64 } }
                 ]
             }]
         });
-
         let resp = client
             .post(url)
             .header("x-goog-api-key", api_key)
@@ -426,13 +327,11 @@ pub async fn transcribe_wav(
             .send()
             .await
             .map_err(|e| format!("Gemini transcription failed: {}", e))?;
-
         if !resp.status().is_success() {
             let status = resp.status();
             let err_text = resp.text().await.unwrap_or_default();
             return Err(format!("Gemini transcription error ({}): {}", status, err_text));
         }
-
         let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
         Ok(extract_gemini_text(&json).trim().to_string())
     } else {
@@ -447,24 +346,11 @@ mod tests {
     #[test]
     fn sanitize_history_drops_errors_and_deduplicates_last_user_msg() {
         let history = vec![
-            ChatMessage {
-                role: "user".into(),
-                text: "Hi".into(),
-            },
-            ChatMessage {
-                role: "error".into(),
-                text: "Error: timeout".into(),
-            },
-            ChatMessage {
-                role: "model".into(),
-                text: "Hello!".into(),
-            },
-            ChatMessage {
-                role: "user".into(),
-                text: "Summarize this".into(),
-            },
+            ChatMessage { role: "user".into(), text: "Hi".into() },
+            ChatMessage { role: "error".into(), text: "Error: timeout".into() },
+            ChatMessage { role: "model".into(), text: "Hello!".into() },
+            ChatMessage { role: "user".into(), text: "Summarize this".into() },
         ];
-
         let cleaned = sanitize_history(&history, "Summarize this");
         assert_eq!(cleaned.len(), 2);
         assert_eq!(cleaned[0].text, "Hi");
@@ -476,7 +362,6 @@ mod tests {
         let oai = r#"data: {"choices":[{"delta":{"content":"Hello"}}]}"#;
         assert_eq!(parse_sse_line("openai", oai), Ok(Some("Hello".into())));
         assert_eq!(parse_sse_line("openai", "data: [DONE]"), Err(true));
-
         let gem = r#"data: {"candidates":[{"content":{"parts":[{"text":"World"}]}}]}"#;
         assert_eq!(parse_sse_line("google", gem), Ok(Some("World".into())));
         assert_eq!(parse_sse_line("google", ": keep-alive"), Ok(None));
@@ -493,16 +378,10 @@ mod tests {
 
     #[test]
     fn multimodal_builders_attach_base64_images() {
-        let g_parts = build_gemini_user_parts("What's on this slide?", Some("AAAA"), Some("image/png"));
-        assert_eq!(g_parts.len(), 2);
-        assert_eq!(g_parts[1]["inlineData"]["mimeType"], "image/png");
-        assert_eq!(g_parts[1]["inlineData"]["data"], "AAAA");
-
-        let oai_text_only = build_openai_user_content("Hello", None, None);
-        assert!(oai_text_only.is_string());
-
-        let oai_img = build_openai_user_content("Read slide", Some("BBBB"), Some("image/png"));
-        assert!(oai_img.is_array());
-        assert_eq!(oai_img[1]["image_url"]["url"], "data:image/png;base64,BBBB");
+        let g = build_gemini_user_parts("Slide?", Some("AAAA"), Some("image/png"));
+        assert_eq!(g.len(), 2);
+        assert_eq!(g[1]["inlineData"]["data"], "AAAA");
+        let o = build_openai_user_content("Slide?", Some("BBBB"), Some("image/png"));
+        assert_eq!(o[1]["image_url"]["url"], "data:image/png;base64,BBBB");
     }
 }

@@ -28,7 +28,7 @@ pub fn get_api_key(_provider: &str) -> Option<String> {
 }
 
 /// Persist an API key in the OS keychain (Secret Service on Linux).
-/// Returns `Keychain` when stored securely, or `FileFallback` if the keychain is unavailable.
+/// Returns `Keychain` when stored securely, or `FileFallback` if unavailable.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn set_api_key(provider: &str, api_key: &str) -> StorageResult {
     let Ok(entry) = entry_for(provider) else {
@@ -37,7 +37,6 @@ pub fn set_api_key(provider: &str, api_key: &str) -> StorageResult {
 
     let trimmed = api_key.trim();
     if trimmed.is_empty() {
-        // Treat missing entry as clean deletion.
         return match entry.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => StorageResult::Keychain,
             Err(_) => StorageResult::FileFallback,
@@ -64,14 +63,10 @@ pub fn set_api_key(_provider: &str, _api_key: &str) -> StorageResult {
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn probe_keychain_available() -> bool {
-    let probe_key = "__latent_probe__";
-    let Ok(entry) = keyring::Entry::new(SERVICE_NAME, probe_key) else {
+    let Ok(entry) = keyring::Entry::new(SERVICE_NAME, "__latent_probe__") else {
         return false;
     };
-    match entry.get_password() {
-        Ok(_) | Err(keyring::Error::NoEntry) => true,
-        Err(_) => false,
-    }
+    matches!(entry.get_password(), Ok(_) | Err(keyring::Error::NoEntry))
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]

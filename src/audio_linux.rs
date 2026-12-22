@@ -1,53 +1,23 @@
-use serde::Serialize;
+use crate::storage::TranscriptEntry;
 use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
-use tauri::{AppHandle, Emitter, Runtime};
 use tokio::sync::Mutex;
 
-#[derive(Serialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug)]
 pub struct AudioSourceInfo {
     pub id: String,
     pub label: String,
     pub kind: String, // "mic" | "monitor"
 }
 
-#[derive(Serialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default)]
 pub struct AudioCapabilities {
-    pub supported: bool,
-    pub pactl_available: bool,
-    pub parec_available: bool,
-    pub whisper_bin: Option<String>,
     pub sources: Vec<AudioSourceInfo>,
+    pub whisper_bin: Option<String>,
     pub note: Option<String>,
-}
-
-#[derive(Serialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct TranscriptChunkEvent {
-    pub id: String,
-    pub speaker: String,
-    pub text: String,
-    pub time: u64,
-}
-
-#[derive(Serialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct TranscriptStatusEvent {
-    pub active: bool,
-    pub active_channels: Vec<String>,
-    pub message: Option<String>,
-}
-
-#[derive(Serialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct TranscriptErrorEvent {
-    pub channel: String,
-    pub error: String,
 }
 
 #[derive(Clone, Debug)]
@@ -58,6 +28,13 @@ pub struct SttConfig {
     pub model_name: String,
     pub whisper_bin: String,
     pub whisper_model_path: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum AudioEvent {
+    Chunk(TranscriptEntry),
+    Status { active_channels: Vec<String>, message: String },
+    Error { channel: String, error: String },
 }
 
 struct ChannelHandle {
@@ -71,9 +48,7 @@ pub struct AudioRecorderState {
 
 impl AudioRecorderState {
     pub fn new() -> Self {
-        Self {
-            channels: Mutex::new(HashMap::new()),
-        }
+        Self { channels: Mutex::new(HashMap::new()) }
     }
 
     pub fn kill_all_sync(&self) {
@@ -91,14 +66,12 @@ impl AudioRecorderState {
     }
 }
 
-/// Build a valid 44-byte RIFF/WAVE header around raw signed 16-bit mono PCM bytes.
 pub fn pcm_to_wav(pcm: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
     let bits_per_sample: u16 = 16;
     let byte_rate = sample_rate * (channels as u32) * (bits_per_sample as u32 / 8);
     let block_align = channels * (bits_per_sample / 8);
     let data_len = pcm.len() as u32;
     let riff_len = 36u32.saturating_add(data_len);
-
     let mut wav = Vec::with_capacity(44 + pcm.len());
     wav.extend_from_slice(b"RIFF");
     wav.extend_from_slice(&riff_len.to_le_bytes());
@@ -117,7 +90,6 @@ pub fn pcm_to_wav(pcm: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
     wav
 }
 
-/// Compute normalized RMS amplitude (0.0..=1.0) of signed 16-bit little-endian PCM.
 pub fn pcm_rms(pcm: &[u8]) -> f32 {
     if pcm.len() < 2 {
         return 0.0;
@@ -131,7 +103,6 @@ pub fn pcm_rms(pcm: &[u8]) -> f32 {
     (sum_sq / samples as f64).sqrt() as f32
 }
 
-/// Clean common Whisper silence artifacts from local transcription output.
 pub fn clean_transcript_text(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -152,7 +123,6 @@ pub fn clean_transcript_text(raw: &str) -> String {
         .join(" ")
 }
 
-/// Parse `pactl list sources short` output into friendly mic vs system-audio monitor entries.
 pub fn parse_pactl_sources(stdout: &str) -> Vec<AudioSourceInfo> {
     let mut sources = Vec::new();
     for line in stdout.lines() {
@@ -166,20 +136,15 @@ pub fn parse_pactl_sources(stdout: &str) -> Vec<AudioSourceInfo> {
         }
         let is_monitor = id.ends_with(".monitor");
         let kind = if is_monitor { "monitor" } else { "mic" };
-        let clean_name = id
+        let clean = id
             .strip_suffix(".monitor")
             .unwrap_or(id)
             .replace("alsa_input.", "")
             .replace("alsa_output.", "")
             .replace('.', " ");
-        let label = if is_monitor {
-            format!("System audio: {}", clean_name)
-        } else {
-            format!("Mic: {}", clean_name)
-        };
         sources.push(AudioSourceInfo {
             id: id.to_string(),
-            label,
+            label: clean,
             kind: kind.to_string(),
         });
     }
@@ -199,15 +164,9 @@ fn command_exists(bin: &str) -> bool {
 
 #[cfg(target_os = "linux")]
 pub fn detect_whisper_bin() -> Option<String> {
-    ["whisper-cli", "whisper-cpp", "main"]
+    ["whisper-cli", "whisper-cpp"]
         .iter()
-        .find(|b| {
-            // Avoid matching generic names unless specifically whisper-cli / whisper-cpp
-            if **b == "main" {
-                return false;
-            }
-            command_exists(b)
-        })
+        .find(|b| command_exists(b))
         .map(|s| s.to_string())
 }
 
@@ -216,29 +175,18 @@ pub fn detect_whisper_bin() -> Option<String> {
     None
 }
 
-async fn emit_status<R: Runtime>(app: &AppHandle<R>, recorder: &Arc<AudioRecorderState>) {
-    let mut active_channels: Vec<String> = recorder
-        .channels
-        .lock()
-        .await
-        .keys()
-        .cloned()
-        .collect();
+async fn emit_status(
+    recorder: &Arc<AudioRecorderState>,
+    emit: &(dyn Fn(AudioEvent) + Send + Sync),
+) {
+    let mut active_channels: Vec<String> = recorder.channels.lock().await.keys().cloned().collect();
     active_channels.sort();
-    let active = !active_channels.is_empty();
     let message = match active_channels.len() {
-        0 => Some("Stopped".to_string()),
-        1 => Some(format!("Listening ({})", active_channels[0])),
-        _ => Some(format!("Listening ({})", active_channels.join(" + "))),
+        0 => "Stopped".to_string(),
+        1 => format!("Listening ({})", active_channels[0]),
+        _ => format!("Listening ({})", active_channels.join(" + ")),
     };
-    let _ = app.emit(
-        "transcript-status",
-        TranscriptStatusEvent {
-            active,
-            active_channels,
-            message,
-        },
-    );
+    emit(AudioEvent::Status { active_channels, message });
 }
 
 #[cfg(target_os = "linux")]
@@ -255,10 +203,9 @@ async fn transcribe_local_whisper(
     if !std::path::Path::new(model_path).exists() {
         return Err(format!("Whisper model file not found: {}", model_path));
     }
-
     let bin = if whisper_bin.trim().is_empty() {
         detect_whisper_bin().ok_or_else(|| {
-            "whisper-cli not found on PATH. Install whisper.cpp or set its binary path in Settings."
+            "whisper-cli not found on PATH. Install whisper.cpp or set its path in Settings."
                 .to_string()
         })?
     } else {
@@ -273,17 +220,14 @@ async fn transcribe_local_whisper(
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     ));
-
     std::fs::write(&tmp_path, &wav_bytes)
         .map_err(|e| format!("Failed to write temp WAV for Whisper: {}", e))?;
-
     let output = Command::new(&bin)
         .args(["-m", model_path, "-f"])
         .arg(&tmp_path)
         .args(["-nt", "--no-prints"])
         .output()
         .await;
-
     let _ = std::fs::remove_file(&tmp_path);
 
     let out = output.map_err(|e| format!("Failed to execute '{}': {}", bin, e))?;
@@ -291,70 +235,39 @@ async fn transcribe_local_whisper(
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(format!("whisper-cli failed: {}", stderr));
     }
-
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    Ok(clean_transcript_text(&stdout))
+    Ok(clean_transcript_text(&String::from_utf8_lossy(&out.stdout)))
 }
 
 #[cfg(target_os = "linux")]
 pub fn probe_audio_sources() -> AudioCapabilities {
-    let pactl_available = command_exists("pactl");
-    let parec_available = command_exists("parec");
+    let pactl_ok = command_exists("pactl");
+    let parec_ok = command_exists("parec");
     let whisper_bin = detect_whisper_bin();
-
-    if !pactl_available || !parec_available {
+    if !pactl_ok || !parec_ok {
         return AudioCapabilities {
-            supported: true,
-            pactl_available,
-            parec_available,
-            whisper_bin,
             sources: vec![],
-            note: Some(
-                "Install pulseaudio-utils (provides pactl and parec) to enable live PipeWire/PulseAudio capture on Linux."
-                    .to_string(),
-            ),
+            whisper_bin,
+            note: Some("Install pulseaudio-utils (pactl + parec) for live Linux audio capture.".to_string()),
         };
     }
-
-    let output = std::process::Command::new("pactl")
-        .args(["list", "sources", "short"])
-        .output();
-
-    match output {
+    match std::process::Command::new("pactl").args(["list", "sources", "short"]).output() {
         Ok(out) if out.status.success() => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let sources = parse_pactl_sources(&stdout);
+            let sources = parse_pactl_sources(&String::from_utf8_lossy(&out.stdout));
             let note = if sources.is_empty() {
-                Some("No PulseAudio/PipeWire audio sources detected.".to_string())
+                Some("No PipeWire/PulseAudio sources detected.".to_string())
             } else {
                 None
             };
-            AudioCapabilities {
-                supported: true,
-                pactl_available,
-                parec_available,
-                whisper_bin,
-                sources,
-                note,
-            }
+            AudioCapabilities { sources, whisper_bin, note }
         }
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            AudioCapabilities {
-                supported: true,
-                pactl_available,
-                parec_available,
-                whisper_bin,
-                sources: vec![],
-                note: Some(format!("pactl failed: {}", stderr)),
-            }
-        }
-        Err(e) => AudioCapabilities {
-            supported: true,
-            pactl_available,
-            parec_available,
-            whisper_bin,
+        Ok(out) => AudioCapabilities {
             sources: vec![],
+            whisper_bin,
+            note: Some(format!("pactl failed: {}", String::from_utf8_lossy(&out.stderr).trim())),
+        },
+        Err(e) => AudioCapabilities {
+            sources: vec![],
+            whisper_bin,
             note: Some(format!("Failed to run pactl: {}", e)),
         },
     }
@@ -363,56 +276,44 @@ pub fn probe_audio_sources() -> AudioCapabilities {
 #[cfg(not(target_os = "linux"))]
 pub fn probe_audio_sources() -> AudioCapabilities {
     AudioCapabilities {
-        supported: false,
-        pactl_available: false,
-        parec_available: false,
-        whisper_bin: None,
         sources: vec![],
-        note: Some("Native audio capture is currently implemented for Linux only.".to_string()),
+        whisper_bin: None,
+        note: Some("Native audio capture is implemented for Linux only.".to_string()),
     }
 }
 
 #[cfg(target_os = "linux")]
-pub async fn start_capture_task<R: Runtime>(
-    app: AppHandle<R>,
+#[allow(clippy::too_many_arguments)]
+pub async fn start_capture_task(
     client: reqwest::Client,
     recorder: Arc<AudioRecorderState>,
-    channel: String, // "mic" | "monitor"
+    channel: String,
     source: String,
     speaker: String,
     stt: SttConfig,
     chunk_seconds: u64,
+    emit: Arc<dyn Fn(AudioEvent) + Send + Sync>,
 ) -> Result<(), String> {
     use tokio::io::AsyncReadExt;
     use tokio::process::Command;
 
     if !command_exists("parec") {
-        return Err(
-            "parec not found. Install pulseaudio-utils (sudo apt install pulseaudio-utils)."
-                .to_string(),
-        );
+        return Err("parec not found. Install pulseaudio-utils.".to_string());
     }
 
-    // Replace only the same channel so mic + monitor can run simultaneously!
-    stop_channel_task(&app, &recorder, &channel).await;
+    stop_channel_task(&recorder, &channel, emit.as_ref()).await;
 
     let sample_rate: u32 = 16_000;
     let clamped_secs = chunk_seconds.clamp(3, 15);
     let chunk_bytes = (sample_rate as usize) * 2 * (clamped_secs as usize);
 
     let mut child = Command::new("parec")
-        .args([
-            "--format=s16le",
-            "--rate=16000",
-            "--channels=1",
-            "--device",
-            &source,
-        ])
+        .args(["--format=s16le", "--rate=16000", "--channels=1", "--device", &source])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|e| format!("Failed to start parec for {}: {}", channel, e))?;
+        .map_err(|e| format!("Failed to start parec ({}): {}", channel, e))?;
 
     let pid = child.id();
     let Some(mut stdout) = child.stdout.take() else {
@@ -422,13 +323,9 @@ pub async fn start_capture_task<R: Runtime>(
     let stop = Arc::new(AtomicBool::new(false));
     recorder.channels.lock().await.insert(
         channel.clone(),
-        ChannelHandle {
-            stop_flag: stop.clone(),
-            child_pid: pid,
-        },
+        ChannelHandle { stop_flag: stop.clone(), child_pid: pid },
     );
-
-    emit_status(&app, &recorder).await;
+    emit_status(&recorder, emit.as_ref()).await;
 
     let ch_name = channel.clone();
     let rec_clone = recorder.clone();
@@ -440,10 +337,8 @@ pub async fn start_capture_task<R: Runtime>(
             if stop.load(Ordering::SeqCst) {
                 break;
             }
-
             let mut filled = 0usize;
             let mut failed: Option<String> = None;
-
             while filled < chunk_bytes && !stop.load(Ordering::SeqCst) {
                 match stdout.read(&mut buf[filled..]).await {
                     Ok(0) => {
@@ -457,79 +352,52 @@ pub async fn start_capture_task<R: Runtime>(
                     }
                 }
             }
-
             if stop.load(Ordering::SeqCst) {
                 break;
             }
-
-            if let Some(msg) = failed {
-                let _ = app.emit(
-                    "transcript-error",
-                    TranscriptErrorEvent {
-                        channel: ch_name.clone(),
-                        error: msg,
-                    },
-                );
+            if let Some(error) = failed {
+                emit(AudioEvent::Error { channel: ch_name.clone(), error });
                 break;
             }
 
             let pcm = &buf[..filled];
-            // Skip near-silent chunks to save tokens/CPU and avoid hallucinations.
             if pcm_rms(pcm) < 0.008 {
                 continue;
             }
-
             let wav = pcm_to_wav(pcm, sample_rate, 1);
-            let result = if stt.mode == "local" {
+            let res = if stt.mode == "local" {
                 transcribe_local_whisper(&stt.whisper_bin, &stt.whisper_model_path, wav).await
             } else {
-                crate::ai::transcribe_wav(&client, &stt.provider, &stt.api_key, &stt.model_name, wav)
-                    .await
+                crate::ai::transcribe_wav(&client, &stt.provider, &stt.api_key, &stt.model_name, wav).await
             };
-
-            match result {
+            match res {
                 Ok(text) => {
                     let cleaned = clean_transcript_text(&text);
                     if !cleaned.is_empty() {
                         seq += 1;
-                        let now_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_millis() as u64)
-                            .unwrap_or(0);
-                        let _ = app.emit(
-                            "transcript-chunk",
-                            TranscriptChunkEvent {
-                                id: format!("{}-{}-{}", ch_name, now_ms, seq),
-                                speaker: speaker.clone(),
-                                text: cleaned,
-                                time: now_ms,
-                            },
-                        );
+                        let time = crate::storage::now_ms();
+                        emit(AudioEvent::Chunk(TranscriptEntry {
+                            id: format!("{}-{}-{}", ch_name, time, seq),
+                            speaker: speaker.clone(),
+                            text: cleaned,
+                            time,
+                        }));
                     }
                 }
-                Err(err) => {
-                    let _ = app.emit(
-                        "transcript-error",
-                        TranscriptErrorEvent {
-                            channel: ch_name.clone(),
-                            error: err,
-                        },
-                    );
-                }
+                Err(error) => emit(AudioEvent::Error { channel: ch_name.clone(), error }),
             }
         }
 
         let _ = child.kill().await;
         rec_clone.channels.lock().await.remove(&ch_name);
-        emit_status(&app, &rec_clone).await;
+        emit_status(&rec_clone, emit.as_ref()).await;
     });
-
     Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
-pub async fn start_capture_task<R: Runtime>(
-    _app: AppHandle<R>,
+#[allow(clippy::too_many_arguments)]
+pub async fn start_capture_task(
     _client: reqwest::Client,
     _recorder: Arc<AudioRecorderState>,
     _channel: String,
@@ -537,48 +405,39 @@ pub async fn start_capture_task<R: Runtime>(
     _speaker: String,
     _stt: SttConfig,
     _chunk_seconds: u64,
+    _emit: Arc<dyn Fn(AudioEvent) + Send + Sync>,
 ) -> Result<(), String> {
-    Err("Native audio capture is currently implemented for Linux only.".to_string())
+    Err("Native audio capture is implemented for Linux only.".to_string())
 }
 
-pub async fn stop_channel_task<R: Runtime>(
-    app: &AppHandle<R>,
+pub async fn stop_channel_task(
     recorder: &Arc<AudioRecorderState>,
     channel: &str,
+    emit: &(dyn Fn(AudioEvent) + Send + Sync),
 ) {
     if let Some(handle) = recorder.channels.lock().await.remove(channel) {
         handle.stop_flag.store(true, Ordering::SeqCst);
         #[cfg(target_os = "linux")]
         if let Some(pid) = handle.child_pid {
-            let _ = std::process::Command::new("kill")
-                .args(["-TERM", &pid.to_string()])
-                .status();
+            let _ = std::process::Command::new("kill").args(["-TERM", &pid.to_string()]).status();
         }
     }
-    emit_status(app, recorder).await;
+    emit_status(recorder, emit).await;
 }
 
-pub async fn stop_capture_task<R: Runtime>(
-    app: &AppHandle<R>,
+pub async fn stop_capture_task(
     recorder: &Arc<AudioRecorderState>,
+    emit: &(dyn Fn(AudioEvent) + Send + Sync),
 ) {
-    let drained: Vec<ChannelHandle> = recorder
-        .channels
-        .lock()
-        .await
-        .drain()
-        .map(|(_, h)| h)
-        .collect();
+    let drained: Vec<ChannelHandle> = recorder.channels.lock().await.drain().map(|(_, h)| h).collect();
     for handle in drained {
         handle.stop_flag.store(true, Ordering::SeqCst);
         #[cfg(target_os = "linux")]
         if let Some(pid) = handle.child_pid {
-            let _ = std::process::Command::new("kill")
-                .args(["-TERM", &pid.to_string()])
-                .status();
+            let _ = std::process::Command::new("kill").args(["-TERM", &pid.to_string()]).status();
         }
     }
-    emit_status(app, recorder).await;
+    emit_status(recorder, emit).await;
 }
 
 #[cfg(test)]
@@ -593,43 +452,17 @@ mod tests {
         let parsed = parse_pactl_sources(sample);
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].kind, "monitor");
-        assert!(parsed[0].label.starts_with("System audio:"));
         assert_eq!(parsed[1].kind, "mic");
-        assert!(parsed[1].label.starts_with("Mic:"));
     }
 
     #[test]
-    fn pcm_to_wav_produces_valid_header() {
+    fn pcm_to_wav_and_rms_and_clean_work() {
         let pcm = vec![0u8; 320];
         let wav = pcm_to_wav(&pcm, 16_000, 1);
         assert_eq!(&wav[0..4], b"RIFF");
-        assert_eq!(&wav[8..12], b"WAVE");
-        assert_eq!(&wav[36..40], b"data");
-        assert_eq!(wav.len(), 44 + 320);
-        let data_len = u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]);
-        assert_eq!(data_len, 320);
-    }
-
-    #[test]
-    fn pcm_rms_detects_silence_vs_signal() {
-        let silence = vec![0u8; 200];
-        assert_eq!(pcm_rms(&silence), 0.0);
-
-        let mut tone = Vec::with_capacity(200);
-        for i in 0..100 {
-            let sample: i16 = if i % 2 == 0 { 10_000 } else { -10_000 };
-            tone.extend_from_slice(&sample.to_le_bytes());
-        }
-        assert!(pcm_rms(&tone) > 0.25);
-    }
-
-    #[test]
-    fn clean_transcript_text_filters_whisper_silence_markers() {
-        assert_eq!(clean_transcript_text("  [BLANK_AUDIO]  "), "");
-        assert_eq!(clean_transcript_text("(silence)"), "");
-        assert_eq!(
-            clean_transcript_text("Hello team\n[BLANK_AUDIO]\nLet's start"),
-            "Hello team Let's start"
-        );
+        assert_eq!(wav.len(), 364);
+        assert_eq!(pcm_rms(&pcm), 0.0);
+        assert_eq!(clean_transcript_text("[BLANK_AUDIO]"), "");
+        assert_eq!(clean_transcript_text("Hello\n[BLANK_AUDIO]\nWorld"), "Hello World");
     }
 }

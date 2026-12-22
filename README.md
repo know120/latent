@@ -1,76 +1,61 @@
 # Latent
 
-Real-time AI meeting assistant built with [Tauri 2](https://v2.tauri.app/), React, and Rust (Linux-first).
+Real-time AI meeting assistant built natively with **Rust** and **[Rune](https://github.com/anomalyco/rune)** (Linux-first, zero Electron/Node/WebView).
 
 ## Features
 
-- **Streaming AI responses** (SSE) for Google Gemini and OpenAI with instant **Stop** cancellation (`Esc`)
+- **Native GPU-rendered UI** powered by `anomalyco/rune` + `rune-kit` (`wgpu` on desktop, `CpuPainter` fallback when no GPU is available)
+- **Streaming AI responses** (SSE) for Google Gemini and OpenAI rendered as native selectable GFM **Markdown** with instant **Stop** cancellation (`Esc`)
 - **Simultaneous dual-stream Linux audio capture** via PipeWire / PulseAudio (`pactl` + `parec`): capture **System Audio** (`Others`) and **Microphone** (`You`) concurrently with RMS silence gating and configurable chunk interval (`3–15s`)
-- **Cloud or local offline STT**: choose between OpenAI Whisper / Gemini inline audio or local `whisper-cli` (`whisper.cpp`) with a GGML model file for zero-API-cost offline transcription
-- **Screen / slide capture context**: snap the current screen (`grim` on Wayland, `scrot` / `gnome-screenshot` / `import` on X11) and attach it to multimodal Gemini or OpenAI vision prompts
-- **Meeting context & transcript panel** with speaker tags (`You` / `Others`), manual transcript entry, per-meeting agenda/notes, and automatic sliding-window prompt injection
+- **Cloud or local offline STT**: OpenAI Whisper / Gemini inline audio or local `whisper-cli` (`whisper.cpp`) with a GGML model file
+- **Screen / slide capture context**: snap the screen (`grim` on Wayland, `scrot` / `gnome-screenshot` / `import` on X11) and attach it to multimodal Gemini or OpenAI vision prompts
+- **Meeting context & transcript panel** with speaker tags (`You` / `Others`), manual entry, per-meeting agenda/notes, and automatic sliding-window prompt injection
 - **One-click meeting quick actions**: *Suggest a reply*, *What should I ask?*, *Summarize so far*, *Explain last point*, and *Action items*
-- **OS Keychain secret storage** via Linux Secret Service (`keyring` crate) with automatic fallback to `0600` `~/.config/com.latent.app/config.json` when no keyring daemon is running
-- **Persistent local meeting history** with auto-titling, deletion, and one-click Markdown export
-- **Overlay-friendly controls**: Always-on-Top pin toggle, window opacity slider, and Wayland/X11 global shortcut status reporting
+- **OS Keychain secret storage** via Linux Secret Service (`keyring` crate) with automatic fallback to `0600` `~/.config/com.latent.app/config.json`
+- **Persistent local meeting history** (`~/.local/share/com.latent.app/sessions.json`) with auto-titling, deletion, and one-click Markdown export
+- **Global shortcut** (`Ctrl+Shift+H` on X11 and via the GlobalShortcuts portal on Wayland), **Always-on-Top** pin preference, and live window **opacity** slider
 
 ## Prerequisites (Linux)
 
-- [Rust](https://www.rust-lang.org/) (1.77.2+, latest stable recommended)
-- Node.js 18+
-- System build & runtime packages (Debian/Ubuntu):
+- [Rust](https://www.rust-lang.org/) (Edition 2024 / latest stable recommended)
+- System libraries (Debian/Ubuntu):
 
 ```bash
-sudo apt install libwebkit2gtk-4.1-dev libsoup-3.0-dev libssl-dev librsvg2-dev libdbus-1-dev pulseaudio-utils
+sudo apt install libdbus-1-dev pulseaudio-utils
 ```
 
 Optional tools:
 - **Screen capture**: `sudo apt install grim` (Wayland) or `sudo apt install scrot` (X11)
-- **Offline STT**: build/install `whisper.cpp` (`whisper-cli` on `PATH`) and download a GGML model (e.g. `ggml-base.en.bin`)
+- **Offline STT**: install `whisper.cpp` (`whisper-cli` on `PATH`) and download a GGML model (e.g. `ggml-base.en.bin`)
 
-> **Note:** `pulseaudio-utils` provides `pactl` and `parec` (works with both PulseAudio and PipeWire via `pipewire-pulse`).
+> **Note:** No Node.js, npm, Vite, or WebKit2GTK packages are required.
 
-## Getting Started
-
-```bash
-npm install
-npm start
-```
-
-The app starts in development mode with hot reload.
-
-## Usage
-
-- **Toggle window**: `Ctrl+Shift+H` (X11; on Wayland, bind a compositor shortcut if the app cannot register a global hotkey)
-- **Pin on top**: Click **Pin** in the header
-- **Send message**: `Enter` (`Shift+Enter` for a newline)
-- **Stop streaming**: Click the stop button or press `Esc`
-- **Dual-stream transcript**: Open **Meeting** in the header, select your **System Monitor** (`Others`) and **Microphone** (`You`), then click **Start** on either channel or **Listen Both**
-- **Screen / slide context**: Click the camera button in the input bar to attach a screenshot to your next question
-- **Export notes**: Click **Export Notes** in the sidebar to copy the meeting transcript, context, and Q&A as Markdown
-
-### API & STT Setup
-
-1. Open **Settings** from the sidebar
-2. Choose **Google Gemini** or **OpenAI** and enter your API key (saved to the OS Keychain / Secret Service when available, otherwise `0600` `config.json`)
-3. Optionally set a custom model ID, switch **Speech-to-Text Engine** to **Local Offline (`whisper-cli`)**, adjust audio chunk interval, add custom system instructions, or tweak window opacity
-
-## Build
+## Run & Test
 
 ```bash
-npm run build      # Frontend production bundle
-npm run package    # Native Tauri installer in src-tauri/target/release/bundle/
+cargo run            # Launch native Rune desktop app
+cargo test           # Run unit tests
+cargo build --release
 ```
 
-## Notes for Linux Wayland Users
+### Headless UI Verification
 
-- Wayland restricts apps from claiming global shortcuts (`Ctrl+Shift+H`) directly. Settings shows your detected session type (`x11` / `wayland`), key storage backend, screenshot tool, Whisper binary, and shortcut status.
-- For system audio capture, PipeWire users should ensure `pipewire-pulse` is active so `pactl list sources short` exposes `.monitor` sources.
+Rune includes headless rendering and inspection in debug builds:
 
-## Tech Stack
+```bash
+./target/debug/latent --snap empty.png --size 1080x720
+./target/debug/latent --scene active --snap active.png --size 1080x720
+./target/debug/latent --scene settings --snap settings.png --size 1080x720
+./target/debug/latent --scene active --tree
+```
 
-- **Desktop framework**: Tauri 2
-- **Frontend**: React 19 + Vite 8
-- **Backend**: Rust (`reqwest` SSE streaming, `tokio`, `keyring`, `base64`)
-- **Linux Audio & Vision**: `pactl` + `parec`, `whisper-cli`, `grim` / `scrot` / `gnome-screenshot` / `import`
-- **AI & STT providers**: Google Gemini (chat, vision, inline WAV), OpenAI (chat, vision, Whisper)
+## Architecture
+
+- `src/main.rs` — Rune `App` bootstrap, `global_shortcut_named`, `poll` event loop, clean exit
+- `src/view.rs` — Native `rune-kit` UI (sidebar, header, streaming Markdown chat, meeting panel, settings modal)
+- `src/model.rs` — `LatentState`, background Tokio + Rune `Waker` bridge, demo scenes
+- `src/ai.rs` — Gemini & OpenAI SSE streaming, multimodal vision payloads, cloud WAV transcription
+- `src/audio_linux.rs` — Dual-stream `pactl`/`parec` capture, WAV encoding, RMS silence gate, local `whisper-cli`
+- `src/screen_linux.rs` — Linux screenshot capture (`grim`, `scrot`, `gnome-screenshot`, `import`)
+- `src/secrets.rs` — OS keychain (`keyring` Secret Service) with `0600` fallback
+- `src/storage.rs` — `config.json` and `sessions.json` persistence under `com.latent.app`

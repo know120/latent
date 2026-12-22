@@ -31,7 +31,6 @@ pub fn detect_capture_tool(session_type: &str) -> Option<&'static str> {
     } else {
         &["scrot", "gnome-screenshot", "import", "grim"]
     };
-
     candidates.iter().copied().find(|tool| command_exists(tool))
 }
 
@@ -46,7 +45,7 @@ fn encode_png(bytes: Vec<u8>, tool: &str) -> Result<ScreenCaptureResult, String>
     }
     if bytes.len() > MAX_IMAGE_BYTES {
         return Err(format!(
-            "Screenshot is {:.1} MiB (limit 8 MiB). Try capturing a smaller display or lower resolution.",
+            "Screenshot is {:.1} MiB (limit 8 MiB).",
             bytes.len() as f64 / (1024.0 * 1024.0)
         ));
     }
@@ -94,21 +93,9 @@ pub async fn capture_screen(session_type: &str) -> Result<ScreenCaptureResult, S
     ));
 
     let cmd_res = match tool {
-        "scrot" => Command::new("scrot")
-            .args(["-o", "-z"])
-            .arg(&tmp_path)
-            .output()
-            .await,
-        "gnome-screenshot" => Command::new("gnome-screenshot")
-            .arg("-f")
-            .arg(&tmp_path)
-            .output()
-            .await,
-        "import" => Command::new("import")
-            .args(["-window", "root"])
-            .arg(&tmp_path)
-            .output()
-            .await,
+        "scrot" => Command::new("scrot").args(["-o", "-z"]).arg(&tmp_path).output().await,
+        "gnome-screenshot" => Command::new("gnome-screenshot").arg("-f").arg(&tmp_path).output().await,
+        "import" => Command::new("import").args(["-window", "root"]).arg(&tmp_path).output().await,
         _ => return Err(format!("Unsupported screenshot tool: {}", tool)),
     };
 
@@ -150,7 +137,6 @@ mod tests {
         assert_eq!(res.bytes, 12);
         assert_eq!(res.tool, "grim");
         assert!(!res.data_base64.is_empty());
-
         assert!(encode_png(b"not a png".to_vec(), "scrot").is_err());
     }
 }
