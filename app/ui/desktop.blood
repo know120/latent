@@ -155,6 +155,48 @@ priv fn gui_qa_label(id: str, fallback: str) -> str {
     fallback.clone()
 }
 
+/// Elevated Liquid Glass capsule button matching clear optical bevel styling (no glossy bar).
+priv fn glass_button(
+    mut v: ui.View<GuiMsg>,
+    key: str,
+    label: str,
+    move msg: GuiMsg,
+) {
+    let shadow_st = v.style(ui.Style {
+        corners: .Capsule
+        bg: .Some(ui.Color.from_rgb(0xd8e4d8u32, 0.04))
+        shadow_blur: 10.0
+        shadow_dy: 3.0
+        shadow_alpha: 0.34
+    })
+    let btn_st = v.style(ui.Style {
+        corners: .Capsule
+        glass: .Surface
+        glass_rim: .Some(ui.GlassRim {
+            width: 0.9
+            glow_spread: 7.0
+            glow: 0.14
+            prism: 0.08
+            sheen: 0.42
+            corner: 0.32
+            wash: 0.04
+        })
+        bg: .Some(ui.Color.from_rgb(0xcfdccfu32, 0.14))
+        hover_bg: .Some(ui.Color.from_rgb(0xd8e6d8u32, 0.22))
+        pressed_bg: .Some(ui.Color.from_rgb(0xc8d4c8u32, 0.10))
+        border_w: 0.9
+        border: .Some(ui.Color.from_rgb(0xe8f0e8u32, 0.34))
+        hover_border: .Some(ui.Color.from_rgb(0xffffffu32, 0.50))
+        pressed_border: .Some(ui.Color.from_rgb(0xdce6dcu32, 0.28))
+        color: .Some(ui.Color.from_rgb(0xf4f6f4u32, 0.96))
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+        pad: ui.Insets.xy(26.0, 7.0)
+    })
+    v.row("$key-shell", ui.Box { w: .Hug, h: .Fixed(34.0), align: .Center, style: shadow_st }) { mut v =>
+        v.button_box(key, label, .Hug, .Fixed(34.0), btn_st, move msg)
+    }
+}
+
 /// Pure desktop message reducer (usable directly in headless `ui.Scene` tests).
 pub fn desktop_update(mut s: GuiState, move msg: GuiMsg) -> str {
     let prompt_to_send = ""
@@ -619,14 +661,8 @@ pub fn desktop_draw(s: GuiState, mut v: ui.View<GuiMsg>) {
                         ui.FieldSpec { style: input_st },
                         { move txt => .PromptChanged(move txt) },
                     )
-                    ui.kit.button(
-                        mut v,
-                        "send-btn",
-                        "Send",
-                        ui.kit.ButtonStyle { kind: .Primary, size: .Md },
-                        .Dark,
-                        .SendPrompt,
-                    )
+                    v.on_key(.Enter, ui.Mods {}, .SendPrompt)
+                    glass_button(mut v, "send-btn", "Send", .SendPrompt)
                 }
             }
 
@@ -698,14 +734,8 @@ pub fn desktop_draw(s: GuiState, mut v: ui.View<GuiMsg>) {
                                 ui.FieldSpec { style: input_st },
                                 { move txt => .TranscriptChanged(move txt) },
                             )
-                            ui.kit.button(
-                                mut v,
-                                "tr-add-btn",
-                                "Add",
-                                ui.kit.ButtonStyle { kind: .Primary, size: .Md },
-                                .Dark,
-                                .AddTranscript,
-                            )
+                            v.on_key(.Enter, ui.Mods {}, .AddTranscript)
+                            glass_button(mut v, "tr-add-btn", "Add", .AddTranscript)
                         }
                     } else {
                         v.col("notes-pane", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
@@ -744,6 +774,7 @@ pub fn desktop_draw(s: GuiState, mut v: ui.View<GuiMsg>) {
                         ui.FieldSpec { style: input_st },
                         { move txt => .RenameDraftChanged(move txt) },
                     )
+                    v.on_key(.Enter, ui.Mods {}, .ConfirmRename)
                     v.row("rename-actions", ui.Box { gap: 8.0, justify: .End }) { mut v =>
                         v.space()
                         ui.kit.button(mut v, "rename-cancel", "Cancel", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, .Dark, .CancelRename)

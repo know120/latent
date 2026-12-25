@@ -372,6 +372,53 @@ test "desktop pkg/ui renders workspace handles field edits and settings modal" {
     let _ = scene.step_with(state, mut sh, ui.OutlineText {}, desktop_draw)
 }
 
+test "desktop submits prompt transcript and rename on Enter" {
+    let cfg = AppConfig.default_config()
+    let sessions = default_sessions()
+    let state = GuiState.new(move cfg, move sessions, default_runtime_info())
+    let scene = ui.Scene.open<GuiMsg>(512, 1120.0, 720.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, desktop_draw)
+
+    // Focus prompt field, commit text, press Enter -> sends prompt and clears draft
+    let prompt_id = ui.key("root").child("workspace").child("assistant").child("composer").child("prompt-field")
+    scene.input_with(mut state, .Focus { id: prompt_id }, desktop_draw, desktop_on_pure)
+    scene.input_with(mut state, .Commit { text: "Give me a quick reply" }, desktop_draw, desktop_on_pure)
+    scene.input_with(mut state, .Key { key: .Enter }, desktop_draw, desktop_on_pure)
+    assert state.prompt_draft == ""
+    assert state.status == "Sending..."
+    if state.sessions.get_view(0) is .Some(s0) {
+        assert s0.messages.len() == 1
+    } else {
+        assert false
+    }
+
+    // Focus transcript field, commit text, press Enter -> adds transcript line and clears draft
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, desktop_draw)
+    let tr_id = ui.key("root").child("workspace").child("context").child("tr-composer").child("transcript-field")
+    scene.input_with(mut state, .Focus { id: tr_id }, desktop_draw, desktop_on_pure)
+    scene.input_with(mut state, .Commit { text: "Ship on Tuesday" }, desktop_draw, desktop_on_pure)
+    scene.input_with(mut state, .Key { key: .Enter }, desktop_draw, desktop_on_pure)
+    assert state.transcript_draft == ""
+    if state.sessions.get_view(0) is .Some(s0) {
+        assert s0.transcript.len() == 1
+    } else {
+        assert false
+    }
+
+    // Open rename modal, focus rename field, type new name, press Enter -> renames meeting
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, desktop_draw)
+    let rename_icon = ui.key("root").child("workspace").child("sidebar").child("session-list").child("sess-row-0").child("sess-rename-0").child("action")
+    scene.input_with(mut state, .Activate { id: rename_icon }, desktop_draw, desktop_on_pure)
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, desktop_draw)
+    let rename_field = ui.key("root").child("rename-backdrop").child("rename-modal").child("rename-field")
+    scene.input_with(mut state, .Focus { id: rename_field }, desktop_draw, desktop_on_pure)
+    let _ = desktop_update(mut state, .RenameDraftChanged("Launch Sync"))
+    scene.input_with(mut state, .Key { key: .Enter }, desktop_draw, desktop_on_pure)
+    assert !state.rename_open
+    assert state.active_title() == "Launch Sync"
+}
+
 test "next_meeting_num avoids duplicates after removal" {
     let sessions: Vec<MeetingSession> = [
         MeetingSession.new("meeting-2", "Meeting 2")
