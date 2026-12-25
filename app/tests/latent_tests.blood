@@ -1,0 +1,585 @@
+namespace latent
+
+test "provider defaults and config normalization" {
+    assert Provider.from_id("openai") == .OpenAi
+    assert Provider.from_id("google") == .Google
+    assert Provider.from_id("unknown") == .Google
+    assert Provider.Google.default_model() == "gemini-2.5-flash"
+    assert Provider.OpenAi.default_model() == "gpt-4.1-mini"
+    assert Provider.Google.next() == .OpenAi
+    assert Provider.OpenAi.next() == .Google
+
+    let cfg = AppConfig {
+        active_provider: .OpenAi
+        google: ProviderConfig { api_key: "  gk-123  ", selected_model: "" }
+        openai: ProviderConfig { api_key: "", selected_model: "   " }
+        chunk_seconds: 99
+    }
+    let norm = cfg.normalized()
+    assert norm.google.selected_model == "gemini-2.5-flash"
+    assert norm.openai.selected_model == "gpt-4.1-mini"
+    assert norm.chunk_seconds == 15
+
+    let low = AppConfig { chunk_seconds: 1, bg_opacity: 10 }.normalized()
+    assert low.chunk_seconds == 3
+    assert low.bg_opacity == 40
+
+    let high = AppConfig { bg_opacity: 150 }.normalized()
+    assert high.bg_opacity == 100
+}
+
+test "config active key and model helpers" {
+    let cfg = AppConfig.default_config()
+    cfg.set_active_key("  test-gem-key  ")
+    cfg.set_active_model("gemini-2.5-pro")
+    assert cfg.active_api_key() == "test-gem-key"
+    assert cfg.active_model() == "gemini-2.5-pro"
+
+    cfg.active_provider = .OpenAi
+    cfg.set_active_key("sk-test-12345")
+    assert cfg.active_api_key() == "sk-test-12345"
+    assert cfg.active_model() == "gpt-4.1-mini"
+}
+
+test "truncate transcript preserves recent newline boundary" {
+    let short = "You: hello\nOthers: hi"
+    assert truncate_transcript(short, 100) == short
+
+    let long_tr = "Others: line one\nYou: line two\nOthers: line three\nYou: final line"
+    let out = truncate_transcript(long_tr, 32)
+    assert out.starts_with("[...earlier transcript omitted...]\n")
+    assert out.contains("You: final line")
+    assert !out.contains("line one")
+}
+
+test "build system prompt combines custom notes and transcript" {
+    let p = build_system_prompt("", "Sprint review", "Others: Ship Friday")
+    assert p.contains("You are Latent")
+    assert p.contains("## Meeting Context & Notes\nSprint review")
+    assert p.contains("## Recent Meeting Transcript\nOthers: Ship Friday")
+
+    let custom = build_system_prompt("Be ultra brief.", "", "")
+    assert custom == "Be ultra brief."
+}
+
+test "sanitize history drops errors empties and duplicate tail" {
+    let history: Vec<MessageEntry> = [
+        MessageEntry { role: .User, text: "First question" }
+        MessageEntry { role: .Error, text: "Network timeout" }
+        MessageEntry { role: .Model, text: "   " }
+        MessageEntry { role: .Model, text: "First answer" }
+        MessageEntry { role: .User, text: "Repeat me" }
+    ]
+    let cleaned = sanitize_history(history, "Repeat me")
+    assert cleaned.len() == 2
+    if cleaned.get_view(0) is .Some(m0) {
+        assert m0.text == "First question"
+    }
+    if cleaned.get_view(1) is .Some(m1) {
+        assert m1.text == "First answer"
+    }
+}
+
+test "session to markdown formats sections cleanly" {
+    let s = MeetingSession.new("m-1", "Design Sync")
+    s.context = "Finalize API"
+    s.transcript.push(TranscriptEntry { speaker: .Others, text: "Should we use gRPC?" })
+    s.messages.push(MessageEntry { role: .User, text: "Give a reply", has_image: true })
+    s.messages.push(MessageEntry { role: .Model, text: "Recommend HTTP/JSON first." })
+    s.messages.push(MessageEntry { role: .Error, text: "ignored error" })
+
+    let md = session_to_markdown(s)
+    assert md.contains("# Design Sync")
+    assert md.contains("## Meeting Context & Notes\nFinalize API")
+    assert md.contains("- **Others**: Should we use gRPC?")
+    assert md.contains("_[Screenshot attached]_")
+    assert md.contains("### Latent\nRecommend HTTP/JSON first.")
+    assert !md.contains("ignored error")
+}
+
+test "build gemini and openai request payloads" {
+    let history: Vec<MessageEntry> = [
+        MessageEntry { role: .User, text: "Hi" }
+        MessageEntry { role: .Model, text: "Hello!" }
+    ]
+    let g = build_gemini_body("Sys prompt", history, "What next?", "QUJD")
+    assert g.contains("\"systemInstruction\"")
+    assert g.contains("\"inlineData\"")
+    assert g.contains("\"QUJD\"")
+
+    let o_std = build_openai_body("gpt-4.1-mini", "Sys", history, "Summarize", "")
+    assert o_std.contains("\"role\":\"system\"")
+    assert o_std.contains("\"role\":\"assistant\"")
+    assert !o_std.contains("image_url")
+
+    let o_reason = build_openai_body("o3-mini", "Sys", history, "Analyze", "QUJD")
+    assert o_reason.contains("\"role\":\"developer\"")
+    assert o_reason.contains("data:image/png;base64,QUJD")
+}
+
+test "extract provider responses and errors" {
+    let gem = "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hello \"},{\"text\":\"world\"}]}}]}"
+    let g_text = parse_provider_response(.Google, gem)?
+    assert g_text == "Hello world"
+
+    let oai = "{\"choices\":[{\"message\":{\"content\":\"Concise bullet\"}}]}"
+    let o_text = parse_provider_response(.OpenAi, oai)?
+    assert o_text == "Concise bullet"
+
+    let err_json = "{\"error\":{\"message\":\"Invalid API key\"}}"
+    assert extract_api_error(err_json) is .Some("Invalid API key")
+
+    let bad_caught = false
+    let _ = parse_provider_response(.OpenAi, err_json) catch {
+        AiError { message } => {
+            assert message.contains("Invalid API key")
+            bad_caught = true
+            ""
+        }
+    }
+    assert bad_caught
+}
+
+test "provider endpoint never embeds api key" {
+    let url = provider_endpoint(.Google, "gemini-2.5-flash")
+    assert url == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+    assert !url.contains("key=")
+    assert provider_auth_header(.Google, "secret") == "x-goog-api-key: secret"
+    assert provider_auth_header(.OpenAi, "sk-xyz") == "Authorization: Bearer sk-xyz"
+}
+
+test "parse pactl sources separates mics and monitors" {
+    let raw = "42\talsa_output.pci-0000_00_1f.3.analog-stereo.monitor\tPipeWire\ts32le\tSUSPENDED\n43\talsa_input.usb-Mic.mono-fallback\tPipeWire\ts16le\tRUNNING\n"
+    let sources = parse_pactl_sources(raw)
+    assert sources.len() == 2
+    if sources.get_view(0) is .Some(s0) {
+        assert s0.kind == .Monitor
+        assert s0.id.ends_with(".monitor")
+    }
+    if sources.get_view(1) is .Some(s1) {
+        assert s1.kind == .Mic
+        assert s1.id.contains("usb-Mic")
+    }
+}
+
+test "clean transcript text filters whisper silence tokens" {
+    assert clean_transcript_text("[BLANK_AUDIO]") == ""
+    assert clean_transcript_text("  (silence)  ") == ""
+    assert clean_transcript_text("[music]") == ""
+    assert clean_transcript_text("Hello team\n[BLANK_AUDIO]\nLet's start.") == "Hello team Let's start."
+}
+
+test "pcm to wav header and speech energy" {
+    let pcm: Vec<u8> = [0, 0, 0, 0, 200, 1, 200, 1]
+    let wav = pcm_to_wav(pcm, 16000, 1)
+    assert wav.len() == 52
+    assert wav[0] == 'R'
+    assert wav[1] == 'I'
+    assert wav[2] == 'F'
+    assert wav[3] == 'F'
+    assert wav[8] == 'W'
+    assert wav[9] == 'A'
+    assert wav[10] == 'V'
+    assert wav[11] == 'E'
+    assert has_speech_energy(pcm, 200)
+    assert !has_speech_energy([0, 0, 0, 0], 10)
+}
+
+test "screen capture tool selection and png validation" {
+    assert pick_capture_tool("wayland", true, true, true, true) == .Some("grim")
+    assert pick_capture_tool("wayland", false, true, true, true) == .Some("gnome-screenshot")
+    assert pick_capture_tool("x11", true, true, true, true) == .Some("scrot")
+    assert pick_capture_tool("x11", false, false, false, false) == .None
+
+    assert is_valid_png([137, 80, 78, 71, 13, 10, 26, 10, 0])
+    assert !is_valid_png([1, 2, 3, 4])
+}
+
+test "storage round trips config sessions and export in MemFs" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty } {
+        let cfg = AppConfig {
+            active_provider: .OpenAi
+            openai: ProviderConfig { api_key: "sk-memfs", selected_model: "gpt-4.1" }
+            chunk_seconds: 8
+        }
+        save_config(cfg)?
+        let loaded = load_config()
+        assert loaded.active_provider == .OpenAi
+        assert loaded.openai.api_key == "sk-memfs"
+        assert loaded.openai.selected_model == "gpt-4.1"
+        assert loaded.chunk_seconds == 8
+
+        let s = MeetingSession.new("standup", "Daily Standup")
+        s.transcript.push(TranscriptEntry { speaker: .You, text: "Working on Blood port." })
+        let list: Vec<MeetingSession> = [s]
+        save_sessions(list)?
+        let restored = load_sessions()
+        assert restored.len() == 1
+        std.sys.Fs.make_dir_all("/tmp")?
+        if restored.get_view(0) is .Some(r0) {
+            assert r0.title == "Daily Standup"
+            export_session_file(r0, "/tmp/standup.md")?
+        }
+        let md = read_text_file("/tmp/standup.md")?
+        assert md.contains("# Daily Standup")
+        assert md.contains("Working on Blood port.")
+    }
+}
+
+test "tui renders workspace interactions and settings modal" {
+    let cfg = AppConfig.default_config()
+    let sessions = default_sessions()
+    let runtime = RuntimeInfo {
+        os_name: "linux"
+        session_type: "wayland"
+        pactl_available: true
+        parec_available: true
+        whisper_bin: .Some("whisper-cli")
+        capture_tool: .Some("grim")
+    }
+    let state = AppState.new(move cfg, move sessions, move runtime)
+    assert !state.show_left_panel && !state.show_right_panel
+    let _ = update(mut state, .ToggleLeftPanel)
+    let _ = update(mut state, .ToggleRightPanel)
+    let app = tui.TestApp.new<Msg>(120, 34)
+    app.draw { mut v => draw(mut state, mut v) }
+
+    assert app.contains("Latent")
+    assert app.contains("Meeting 1")
+    assert app.contains("Meetings")
+    assert app.contains("Assistant")
+    assert app.contains("Context")
+    assert app.contains("Reply")
+    assert app.contains("Ask")
+    assert app.contains("Summarize")
+    assert app.contains("Explain")
+    assert app.contains("Actions")
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0
+
+    // Add transcript line and run a quick action via update
+    state.push_transcript(.Others, "What is our launch date?")
+    let _ = update(mut state, .NewMeeting)
+    assert state.sessions.len() == 2
+    assert state.active_idx == 1
+    let _ = update(mut state, .SelectMeeting(0))
+    let _ = update(mut state, .ExportMarkdown)
+    assert state.last_export_md.contains("What is our launch date?")
+
+    // Toggle settings modal and switch provider
+    let _ = update(mut state, .OpenSettings)
+    assert state.settings_open
+    let _ = update(mut state, .ToggleProvider)
+    assert state.cfg.active_provider == .OpenAi
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("Latent Settings")
+    assert app.contains("OpenAI")
+    assert app.contains("Custom instructions...")
+    assert app.contains("whisper-cli")
+    assert app.contains("grim")
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0
+
+    // Close settings and verify 80x24 compact layout
+    let _ = update(mut state, .CloseSettings)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert !app.contains("Latent Settings")
+
+    let app80 = tui.TestApp.new<Msg>(80, 24)
+    app80.draw { mut v => draw(mut state, mut v) }
+    assert app80.contains("Assistant")
+    assert app80.contains("Context")
+    assert app80.contains("1:Reply")
+    assert app80.contains("5:Actions")
+    assert tui.lint_layout(app80.rt.view.decl, app80.rt.laid).len() == 0
+}
+
+test "tui routes typing backspace enter and paste to focused text inputs" {
+    let cfg = AppConfig.default_config()
+    let sessions = default_sessions()
+    let state = AppState.new(move cfg, move sessions, default_runtime_info())
+    let empty_rx: [u8; 0] = []
+
+    // Focus the prompt input and type 's', 'q', '?', then backspace '?' and submit
+    state.focused_field = .Prompt
+    let _ = handle_input_event(mut state, terminal.Event.Key { code: 's', mods: 0, kind: terminal.KEY_PRESS }, empty_rx)
+    let _ = handle_input_event(mut state, terminal.Event.Key { code: 'q', mods: 0, kind: terminal.KEY_PRESS }, empty_rx)
+    let _ = handle_input_event(mut state, terminal.Event.Key { code: '?', mods: 0, kind: terminal.KEY_PRESS }, empty_rx)
+    assert !state.settings_open
+    assert state.prompt_input.text() == "sq?"
+
+    let _ = handle_input_event(mut state, terminal.Event.Key { code: terminal.KEY_BACKSPACE, mods: 0, kind: terminal.KEY_PRESS }, empty_rx)
+    assert state.prompt_input.text() == "sq"
+
+    let _ = handle_input_event(mut state, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, empty_rx)
+    assert state.prompt_input.text() == ""
+    assert state.pending_prompt == "sq"
+
+    // Ctrl+S opens Settings even while a text box is focused
+    let _ = handle_input_event(mut state, terminal.Event.Key { code: 's', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, empty_rx)
+    assert state.settings_open
+
+    // Bracketed paste into API key input keeps raw secret masked on screen
+    state.focused_field = .ApiKey
+    let secret = std.bytes.of_str("sk-secret-key-9999")
+    let span = std.bytes.Span { off: 0, len: secret.len().to_u32() }
+    let _ = handle_input_event(mut state, terminal.Event.Paste { span }, secret)
+    assert state.api_key_input.text() == "sk-secret-key-9999"
+
+    let app = tui.TestApp.new<Msg>(120, 30)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert !app.contains("sk-secret-key-9999")
+    assert app.contains("******************")
+}
+
+test "desktop pkg/ui renders workspace handles field edits and settings modal" {
+    let cfg = AppConfig.default_config()
+    let sessions = default_sessions()
+    let runtime = RuntimeInfo {
+        os_name: "linux"
+        session_type: "wayland"
+        pactl_available: true
+        parec_available: true
+        whisper_bin: .Some("whisper-cli")
+        capture_tool: .Some("grim")
+    }
+    let state = GuiState.new(move cfg, move sessions, move runtime)
+    assert !state.show_left_panel && !state.show_right_panel
+    let _ = desktop_update(mut state, .ToggleLeftPanel)
+    let _ = desktop_update(mut state, .ToggleRightPanel)
+    let scene = ui.Scene.open<GuiMsg>(512, 1120.0, 720.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, desktop_draw)
+
+    // Activate "+ New Meeting" button through ui.Scene hit/id path
+    let new_btn = ui.key("root").child("workspace").child("sidebar").child("new-meeting")
+    scene.input_with(mut state, .Activate { id: new_btn }, desktop_draw, desktop_on_pure)
+    assert state.sessions.len() == 2
+    assert state.active_idx == 1
+
+    // Edit prompt draft and send via pure reducer
+    let _ = desktop_update(mut state, .PromptChanged("Summarize decisions"))
+    assert state.prompt_draft == "Summarize decisions"
+    let pending = desktop_update(mut state, .SendPrompt)
+    assert pending == "Summarize decisions"
+    assert state.prompt_draft == ""
+
+    // Add transcript line and export Markdown
+    let _ = desktop_update(mut state, .TranscriptChanged("Let's ship on Monday."))
+    let _ = desktop_update(mut state, .AddTranscript)
+    let _ = desktop_update(mut state, .ExportMarkdown)
+    assert state.last_export_md.contains("Let's ship on Monday.")
+
+    // Open settings modal, switch provider, edit API key, toggle always-on-top & opacity, save
+    let _ = desktop_update(mut state, .OpenSettings)
+    assert state.settings_open
+    let _ = desktop_update(mut state, .ToggleProvider)
+    assert state.cfg.active_provider == .OpenAi
+    let _ = desktop_update(mut state, .ApiKeyChanged("sk-gui-test"))
+    let _ = desktop_update(mut state, .ToggleAlwaysOnTop)
+    assert state.cfg.always_on_top
+    let _ = desktop_update(mut state, .OpacityDec)
+    assert state.cfg.bg_opacity == 80
+    for _ in 0..20 {
+        let _ = desktop_update(mut state, .OpacityDec)
+    }
+    assert state.cfg.bg_opacity == 40
+    for _ in 0..20 {
+        let _ = desktop_update(mut state, .OpacityInc)
+    }
+    assert state.cfg.bg_opacity == 100
+    let _ = desktop_update(mut state, .SaveSettings)
+    assert !state.settings_open
+    assert state.cfg.openai.api_key == "sk-gui-test"
+
+    // Step scene cleanly with settings closed
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, desktop_draw)
+}
+
+test "desktop submits prompt transcript and rename on Enter" {
+    let cfg = AppConfig.default_config()
+    let sessions = default_sessions()
+    let state = GuiState.new(move cfg, move sessions, default_runtime_info())
+    let _ = desktop_update(mut state, .ToggleLeftPanel)
+    let _ = desktop_update(mut state, .ToggleRightPanel)
+    let scene = ui.Scene.open<GuiMsg>(512, 1120.0, 720.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, desktop_draw)
+
+    // Focus prompt field, commit text, press Enter -> sends prompt and clears draft
+    let prompt_id = ui.key("root").child("workspace").child("assistant").child("composer").child("prompt-field")
+    scene.input_with(mut state, .Focus { id: prompt_id }, desktop_draw, desktop_on_pure)
+    scene.input_with(mut state, .Commit { text: "Give me a quick reply" }, desktop_draw, desktop_on_pure)
+    scene.input_with(mut state, .Key { key: .Enter }, desktop_draw, desktop_on_pure)
+    assert state.prompt_draft == ""
+    assert state.status == "Sending..."
+    if state.sessions.get_view(0) is .Some(s0) {
+        assert s0.messages.len() == 1
+    } else {
+        assert false
+    }
+
+    // Focus transcript field, commit text, press Enter -> adds transcript line and clears draft
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, desktop_draw)
+    let tr_id = ui.key("root").child("workspace").child("context").child("tr-composer").child("transcript-field")
+    scene.input_with(mut state, .Focus { id: tr_id }, desktop_draw, desktop_on_pure)
+    scene.input_with(mut state, .Commit { text: "Ship on Tuesday" }, desktop_draw, desktop_on_pure)
+    scene.input_with(mut state, .Key { key: .Enter }, desktop_draw, desktop_on_pure)
+    assert state.transcript_draft == ""
+    if state.sessions.get_view(0) is .Some(s0) {
+        assert s0.transcript.len() == 1
+    } else {
+        assert false
+    }
+
+    // Open rename modal, focus rename field, type new name, press Enter -> renames meeting
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, desktop_draw)
+    let rename_icon = ui.key("root").child("workspace").child("sidebar").child("session-list").child("sess-row-0").child("sess-rename-0").child("action")
+    scene.input_with(mut state, .Activate { id: rename_icon }, desktop_draw, desktop_on_pure)
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, desktop_draw)
+    let rename_field = ui.key("root").child("rename-backdrop").child("rename-modal").child("rename-field")
+    scene.input_with(mut state, .Focus { id: rename_field }, desktop_draw, desktop_on_pure)
+    let _ = desktop_update(mut state, .RenameDraftChanged("Launch Sync"))
+    scene.input_with(mut state, .Key { key: .Enter }, desktop_draw, desktop_on_pure)
+    assert !state.rename_open
+    assert state.active_title() == "Launch Sync"
+}
+
+test "next_meeting_num avoids duplicates after removal" {
+    let sessions: Vec<MeetingSession> = [
+        MeetingSession.new("meeting-2", "Meeting 2")
+        MeetingSession.new("meeting-5", "Sprint Planning")
+        MeetingSession.new("custom-id", "Custom")
+    ]
+    assert next_meeting_num(sessions) == 6
+}
+
+test "desktop hides panels renames and removes meetings" {
+    let cfg = AppConfig.default_config()
+    let sessions = default_sessions()
+    let state = GuiState.new(move cfg, move sessions, default_runtime_info())
+    assert !state.show_left_panel && !state.show_right_panel
+    let _ = desktop_update(mut state, .ToggleLeftPanel)
+    let _ = desktop_update(mut state, .ToggleRightPanel)
+    let scene = ui.Scene.open<GuiMsg>(512, 560.0, 360.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, desktop_draw)
+
+    // Hide left and right panels via collapse icon buttons on the panels themselves
+    let collapse_left = ui.key("root").child("workspace").child("sidebar").child("brand").child("collapse-left").child("action")
+    scene.input_with(mut state, .Activate { id: collapse_left }, desktop_draw, desktop_on_pure)
+    assert !state.show_left_panel
+    let collapse_right = ui.key("root").child("workspace").child("context").child("ctx-header").child("collapse-right").child("action")
+    scene.input_with(mut state, .Activate { id: collapse_right }, desktop_draw, desktop_on_pure)
+    assert !state.show_right_panel
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, desktop_draw)
+
+    // Reopen both panels via expand icon buttons in the assistant header
+    let expand_left = ui.key("root").child("workspace").child("assistant").child("assistant-header").child("expand-left").child("action")
+    scene.input_with(mut state, .Activate { id: expand_left }, desktop_draw, desktop_on_pure)
+    assert state.show_left_panel
+    let expand_right = ui.key("root").child("workspace").child("assistant").child("assistant-header").child("expand-right").child("action")
+    scene.input_with(mut state, .Activate { id: expand_right }, desktop_draw, desktop_on_pure)
+    assert state.show_right_panel
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, desktop_draw)
+
+    // Create a second meeting via the button, rename it via the row pencil icon, reject blank name, save
+    let new_btn = ui.key("root").child("workspace").child("sidebar").child("new-meeting")
+    scene.input_with(mut state, .Activate { id: new_btn }, desktop_draw, desktop_on_pure)
+    assert state.sessions.len() == 2
+    assert state.active_idx == 1
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, desktop_draw)
+    let rename_icon = ui.key("root").child("workspace").child("sidebar").child("session-list").child("sess-row-1").child("sess-rename-1").child("action")
+    scene.input_with(mut state, .Activate { id: rename_icon }, desktop_draw, desktop_on_pure)
+    assert state.rename_open
+    let _ = desktop_update(mut state, .RenameDraftChanged("   "))
+    let _ = desktop_update(mut state, .ConfirmRename)
+    assert state.rename_open
+    assert state.status == "Enter a meeting name"
+    let _ = desktop_update(mut state, .RenameDraftChanged("Q1 Planning"))
+    let save_btn = ui.key("root").child("rename-backdrop").child("rename-modal").child("rename-actions").child("rename-save")
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, desktop_draw)
+    scene.input_with(mut state, .Activate { id: save_btn }, desktop_draw, desktop_on_pure)
+    assert !state.rename_open
+    assert state.active_title() == "Q1 Planning"
+
+    // Remove meeting 0 via the row trash icon while meeting 1 is active -> active_idx shifts to 0
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, desktop_draw)
+    let remove_icon = ui.key("root").child("workspace").child("sidebar").child("session-list").child("sess-row-0").child("sess-remove-0").child("action")
+    scene.input_with(mut state, .Activate { id: remove_icon }, desktop_draw, desktop_on_pure)
+    assert state.sessions.len() == 1
+    assert state.active_idx == 0
+    assert state.active_title() == "Q1 Planning"
+
+    // Cannot remove the only remaining meeting
+    let _ = desktop_update(mut state, .RemoveMeeting(0))
+    assert state.sessions.len() == 1
+    assert state.status == "Cannot remove the only meeting"
+
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, desktop_draw)
+}
+
+test "tui hides panels renames and removes meetings" {
+    let cfg = AppConfig.default_config()
+    let sessions = default_sessions()
+    let state = AppState.new(move cfg, move sessions, default_runtime_info())
+    assert !state.show_left_panel && !state.show_right_panel
+    let _ = update(mut state, .ToggleLeftPanel)
+    let _ = update(mut state, .ToggleRightPanel)
+    let empty_rx: [u8; 0] = []
+    let app = tui.TestApp.new<Msg>(120, 34)
+
+    // Hide left panel and confirm Meetings panel disappears while compact bar appears
+    let _ = handle_input_event(mut state, terminal.Event.Key { code: '[', mods: 0, kind: terminal.KEY_PRESS }, empty_rx)
+    assert !state.show_left_panel
+    app.draw { mut v => draw(mut state, mut v) }
+    assert !app.contains("Meetings")
+    assert app.contains("→")
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0
+
+    // Hide right panel and confirm Context panel disappears
+    let _ = handle_input_event(mut state, terminal.Event.Key { code: ']', mods: 0, kind: terminal.KEY_PRESS }, empty_rx)
+    assert !state.show_right_panel
+    app.draw { mut v => draw(mut state, mut v) }
+    assert !app.contains("Context")
+    assert app.contains("←")
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0
+
+    // Restore both panels
+    let _ = update(mut state, .ToggleLeftPanel)
+    let _ = update(mut state, .ToggleRightPanel)
+    assert state.show_left_panel && state.show_right_panel
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("✎")
+    assert app.contains("×")
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0
+
+    // Add second meeting, rename via modal and Enter, verify layout
+    let _ = update(mut state, .NewMeeting)
+    let _ = update(mut state, .OpenRename(1))
+    assert state.rename_open
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("Rename Meeting")
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0
+
+    state.rename_input.set_text("Design Review")
+    let _ = handle_input_event(mut state, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, empty_rx)
+    assert !state.rename_open
+    assert state.active_session_title() == "Design Review"
+
+    // Remove meeting 0 while active_idx == 1 -> keeps Design Review active at 0
+    let _ = update(mut state, .RemoveMeeting(0))
+    assert state.sessions.len() == 1
+    assert state.active_idx == 0
+    assert state.active_session_title() == "Design Review"
+
+    // Refuse removing the last meeting
+    let _ = update(mut state, .RemoveMeeting(0))
+    assert state.sessions.len() == 1
+    assert state.status == "Cannot remove the only meeting"
+
+    // Verify 80x24 compact bar still lays out cleanly with icon controls
+    let app80 = tui.TestApp.new<Msg>(80, 24)
+    app80.draw { mut v => draw(mut state, mut v) }
+    assert app80.contains("✎")
+    assert app80.contains("×")
+    assert tui.lint_layout(app80.rt.view.decl, app80.rt.laid).len() == 0
+}

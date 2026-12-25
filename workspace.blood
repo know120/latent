@@ -1,0 +1,16 @@
+Workspace {
+    members: [
+        "app",
+        "vendor/abi",
+        "vendor/ansi",
+        "vendor/fuzzy",
+        "vendor/terminal",
+        "vendor/tui",
+        "vendor/ui",
+        "vendor/ui/authority",
+        "vendor/ui/doc",
+        "vendor/ui/handoff",
+        "vendor/ui/render_plan",
+        "vendor/ui/tokens",
+    ]
+}

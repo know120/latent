@@ -1,61 +1,72 @@
-# Latent
+# Latent — Blood Edition
 
-Real-time AI meeting assistant built natively with **Rust** and **[Rune](https://github.com/anomalyco/rune)** (Linux-first, zero Electron/Node/WebView).
+A Linux-first, real-time AI meeting assistant rewritten from scratch in **Blood** (`anomalyco/blood`, pre-alpha `v0.0.23`) on branch `feat/blood`.
 
-## Features
+> **Note:** Blood is pre-alpha. HTTPS requests intentionally use system `curl` via `std.sys.Process` instead of Blood's unaudited `pkg/tls` / `std.crypto` modules.
 
-- **Native GPU-rendered UI** powered by `anomalyco/rune` + `rune-kit` (`wgpu` on desktop, `CpuPainter` fallback when no GPU is available)
-- **Streaming AI responses** (SSE) for Google Gemini and OpenAI rendered as native selectable GFM **Markdown** with instant **Stop** cancellation (`Esc`)
-- **Simultaneous dual-stream Linux audio capture** via PipeWire / PulseAudio (`pactl` + `parec`): capture **System Audio** (`Others`) and **Microphone** (`You`) concurrently with RMS silence gating and configurable chunk interval (`3–15s`)
-- **Cloud or local offline STT**: OpenAI Whisper / Gemini inline audio or local `whisper-cli` (`whisper.cpp`) with a GGML model file
-- **Screen / slide capture context**: snap the screen (`grim` on Wayland, `scrot` / `gnome-screenshot` / `import` on X11) and attach it to multimodal Gemini or OpenAI vision prompts
-- **Meeting context & transcript panel** with speaker tags (`You` / `Others`), manual entry, per-meeting agenda/notes, and automatic sliding-window prompt injection
-- **One-click meeting quick actions**: *Suggest a reply*, *What should I ask?*, *Summarize so far*, *Explain last point*, and *Action items*
-- **OS Keychain secret storage** via Linux Secret Service (`keyring` crate) with automatic fallback to `0600` `~/.config/com.latent.app/config.json`
-- **Persistent local meeting history** (`~/.local/share/com.latent.app/sessions.json`) with auto-titling, deletion, and one-click Markdown export
-- **Global shortcut** (`Ctrl+Shift+H` on X11 and via the GlobalShortcuts portal on Wayland), **Always-on-Top** pin preference, and live window **opacity** slider
+## UI Modes
 
-## Prerequisites (Linux)
+- **Native Desktop Window (`pkg/ui`) — default (`latent` or `latent gui`)**:
+  - 3-column GPU-accelerated desktop app (`560 × 360` compact dark translucent theme, left & right panels hidden by default) with **Meetings** sidebar, **Assistant** chat with 5 quick actions + native editable composer (`v.field` with caret, selection, copy/cut/paste, undo/redo), and tabbed **Transcript / Notes** pane.
+  - Centered **Settings** modal (`Cmd/Ctrl+S`) for provider switching (Gemini / OpenAI), API key, model ID, system prompt, STT mode, chunk interval, and Linux runtime diagnostics.
+  - Shortcuts: `Cmd/Ctrl+S` Settings, `Cmd/Ctrl+N` New meeting, `Cmd/Ctrl+T` Switch Transcript/Notes, `Cmd/Ctrl+E` Export Markdown, `Esc` Close Settings.
+- **Terminal UI Fallback (`pkg/tui`) — `latent tui`**:
+  - Pure-Blood terminal workspace with zero GPU/C dependencies, responsive `80×24` and `120×30+` layouts, full focused text-box typing/editing/bracketed-paste routing, masked API key input, and Settings modal.
 
-- [Rust](https://www.rust-lang.org/) (Edition 2024 / latest stable recommended)
-- System libraries (Debian/Ubuntu):
+## Platform Requirements for the Native Desktop Window (`pkg/ui`)
+
+| Platform | Needs |
+| --- | --- |
+| macOS | Xcode Command Line Tools 16.3+ (uses Metal directly) |
+| Linux | Clang 19+, a Vulkan driver, `wgpu-native` v29, and dev packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz, and Fontconfig |
+| Windows | Experimental (Win32, Direct3D 12, DirectWrite) |
+
+On Linux without those desktop dev packages installed, `blood test` still runs headless `ui.Scene` / `ui.FakeShell` and `tui.TestApp` tests, and `latent tui` / CLI subcommands run anywhere.
+
+## Module Layout
+
+| File | Purpose |
+| --- | --- |
+| `workspace.blood` | Workspace root declaring `app` (and temporary `vendor/` packages) |
+| `app/package.blood` | Package manifest (`ui` + `tui` dependencies) |
+| `app/main.blood` | Entrypoint dispatching native desktop GUI, TUI fallback, and CLI subcommands |
+| `app/ui/desktop.blood` | Native Blood `pkg/ui` desktop window (`GuiState`, `GuiMsg`, `desktop_draw`, `desktop_on_live`) |
+| `app/ui/app.blood` | Terminal UI fallback (`pkg/tui`) with focused-field key/paste routing and responsive layout |
+| `app/core/types.blood` | Core types (`Provider`, `SttMode`, `AppConfig`, `MeetingSession`, `QuickAction`, `RuntimeInfo`) |
+| `app/core/prompt.blood` | Transcript truncation, system prompt composition, history sanitization, Markdown export, Gemini/OpenAI JSON builders & parsers |
+| `app/core/storage.blood` | XDG config/session JSON persistence and Markdown export via `std.sys.Fs` and `std.sys.Env` |
+| `app/core/ai.blood` | Provider HTTPS client via system `curl` (`std.sys.Process`) using private temp files (`0700` dir) for payloads & auth headers |
+| `app/platform/audio_linux.blood` | `pactl` source parser, Whisper silence-marker cleanup, RIFF/WAVE encoder, speech-energy detector, tool probing |
+| `app/platform/screen_linux.blood` | Wayland/X11 screenshot tool selection, PNG magic check, Linux runtime detection |
+| `app/tests/latent_tests.blood` | Unit tests, `std.sys.MemFs` storage tests, `tui.TestApp` tests, and `ui.Scene` headless desktop tests |
+
+## Build & Run
+
+> **Temporary `vendor/` workaround (Blood `v0.0.23`):** Blood `v0.0.23` passes `-fno-gnu-inline-asm` when compiling C sources for external dependencies, which breaks `pkg/ui`'s Linux `UI_LINUX_DEP_LIB(...)` `__asm__(".section .deplibs,...")` macro. Until this is fixed upstream in `anomalyco/blood`, `workspace.blood` points to a locally vendored, patched copy of the `ui`/`tui` dependency closure under `vendor/` (kept out of git). Once addressed in a future Blood release, delete `vendor/` and `workspace.blood`, restore `source: .Blood` (with `allow_callbacks: ["blood_ui_live_relayout_cb"]` and the `tui`/`terminal` grant) in `app/package.blood`, and run `blood pkg lock`.
 
 ```bash
-sudo apt install libdbus-1-dev pulseaudio-utils
+export PATH="$HOME/.blood/bin:$PATH"
+blood pkg lock
+blood check
+blood test
+blood build latent.main -o ./latent-bin
+
+# On Linux, if wgpu-native v29 is installed in a custom prefix (e.g. ~/.local/wgpu-native),
+# pass a Clang wrapper via BLOOD_CC (see vendor/ui/README.md):
+BLOOD_CC="$HOME/.local/bin/wgpu-cc" blood build latent.main -o ./latent-bin
+BLOOD_CC="$HOME/.local/bin/wgpu-cc" blood test -k latent.
+
+# Native desktop window (default)
+./latent-bin
+
+# Terminal UI fallback
+./latent-bin tui
+
+# CLI subcommands
+./latent-bin help
+./latent-bin info
+./latent-bin sources
+./latent-bin export
+./latent-bin ask "Summarize the trade-offs we just discussed"
+./latent-bin action reply
 ```
-
-Optional tools:
-- **Screen capture**: `sudo apt install grim` (Wayland) or `sudo apt install scrot` (X11)
-- **Offline STT**: install `whisper.cpp` (`whisper-cli` on `PATH`) and download a GGML model (e.g. `ggml-base.en.bin`)
-
-> **Note:** No Node.js, npm, Vite, or WebKit2GTK packages are required.
-
-## Run & Test
-
-```bash
-cargo run            # Launch native Rune desktop app
-cargo test           # Run unit tests
-cargo build --release
-```
-
-### Headless UI Verification
-
-Rune includes headless rendering and inspection in debug builds:
-
-```bash
-./target/debug/latent --snap empty.png --size 1080x720
-./target/debug/latent --scene active --snap active.png --size 1080x720
-./target/debug/latent --scene settings --snap settings.png --size 1080x720
-./target/debug/latent --scene active --tree
-```
-
-## Architecture
-
-- `src/main.rs` — Rune `App` bootstrap, `global_shortcut_named`, `poll` event loop, clean exit
-- `src/view.rs` — Native `rune-kit` UI (sidebar, header, streaming Markdown chat, meeting panel, settings modal)
-- `src/model.rs` — `LatentState`, background Tokio + Rune `Waker` bridge, demo scenes
-- `src/ai.rs` — Gemini & OpenAI SSE streaming, multimodal vision payloads, cloud WAV transcription
-- `src/audio_linux.rs` — Dual-stream `pactl`/`parec` capture, WAV encoding, RMS silence gate, local `whisper-cli`
-- `src/screen_linux.rs` — Linux screenshot capture (`grim`, `scrot`, `gnome-screenshot`, `import`)
-- `src/secrets.rs` — OS keychain (`keyring` Secret Service) with `0600` fallback
-- `src/storage.rs` — `config.json` and `sessions.json` persistence under `com.latent.app`

@@ -1,0 +1,1042 @@
+namespace latent
+
+/// Which text input widget currently holds keyboard focus in the active frame.
+@derive(Copy, Eq)
+pub enum FocusedField {
+    None
+    Prompt
+    Transcript
+    Notes
+    Rename
+    ApiKey
+    Model
+    SystemPrompt
+}
+
+/// Interactive UI messages for the Latent TUI workspace.
+@derive(Copy, Eq)
+pub enum Msg {
+    NewMeeting
+    SelectMeeting(u64)
+    CycleMeeting
+    OpenRename(u64)
+    ConfirmRename
+    CancelRename
+    RemoveMeeting(u64)
+    ToggleLeftPanel
+    ToggleRightPanel
+    RunQuickAction(u64)
+    SendPrompt
+    AddTranscript
+    ToggleSpeaker
+    ToggleContextTab
+    ClearTranscript
+    ExportMarkdown
+    OpenSettings
+    CloseSettings
+    ToggleProvider
+    ToggleSttMode
+    ChunkDec
+    ChunkInc
+    SaveSettings
+    QuitApp
+}
+
+/// Complete client state for the Latent meeting assistant TUI.
+pub struct AppState {
+    pub cfg: AppConfig
+    pub sessions: Vec<MeetingSession>
+    pub active_idx: u64 = 0
+    pub context_tab: u64 = 0
+    pub speaker: Speaker = .Others
+    pub show_left_panel: bool = false
+    pub show_right_panel: bool = false
+    pub rename_open: bool = false
+    pub rename_target_idx: u64 = 0
+    pub settings_open: bool = false
+    pub focused_field: FocusedField = .None
+    pub status: str = "Ready"
+    pub runtime: RuntimeInfo
+    pub last_export_md: str = ""
+    pub pending_prompt: str = ""
+    pub pending_export: bool = false
+    pub pending_save_config: bool = false
+    pub pending_save_sessions: bool = false
+    pub prompt_input: tui.TextInputState
+    pub transcript_input: tui.TextInputState
+    pub notes_input: tui.TextInputState
+    pub rename_input: tui.TextInputState
+    pub api_key_input: tui.TextInputState
+    pub model_input: tui.TextInputState
+    pub system_prompt_input: tui.TextInputState
+}
+
+pub fn default_runtime_info() -> RuntimeInfo {
+    RuntimeInfo {
+        os_name: "linux"
+        session_type: "unknown"
+        pactl_available: false
+        parec_available: false
+        whisper_bin: .None
+        capture_tool: .None
+    }
+}
+
+pub fn AppState.new(move cfg: AppConfig, move sessions: Vec<MeetingSession>, move runtime: RuntimeInfo) -> AppState {
+    let list = if sessions.len() == 0 { default_sessions() } else { move sessions }
+    let model_input = tui.TextInputState.single_line()
+    model_input.set_text(cfg.active_model())
+    let api_key_input = tui.TextInputState.single_line()
+    api_key_input.set_text(cfg.active_api_key())
+    let system_prompt_input = tui.TextInputState.single_line()
+    system_prompt_input.set_text(cfg.system_prompt.clone())
+    let notes_input = tui.TextInputState.single_line()
+    if list.get_view(0) is .Some(first) {
+        notes_input.set_text(first.context.clone())
+    }
+    let has_key = !cfg.active_api_key().trim().is_empty()
+    let status = if has_key { "Ready" } else { "No API key (Ctrl+S)" }
+    AppState {
+        cfg
+        sessions: list
+        runtime
+        status
+        prompt_input: tui.TextInputState.single_line()
+        transcript_input: tui.TextInputState.single_line()
+        notes_input
+        rename_input: tui.TextInputState.single_line()
+        api_key_input
+        model_input
+        system_prompt_input
+    }
+}
+
+pub fn AppState.active_session_title(s: AppState) -> str {
+    if s.sessions.get_view(s.active_idx) is .Some(sess) {
+        sess.title.clone()
+    } else {
+        "Meeting"
+    }
+}
+
+pub fn AppState.active_system_prompt(s: AppState) -> str {
+    let ctx = if s.sessions.get_view(s.active_idx) is .Some(sess) { sess.context.clone() } else { "" }
+    let tr = if s.cfg.include_transcript {
+        if s.sessions.get_view(s.active_idx) is .Some(sess) { sess.transcript_text() } else { "" }
+    } else {
+        ""
+    }
+    build_system_prompt(s.cfg.system_prompt, ctx, tr)
+}
+
+pub fn AppState.export_active_markdown(mut s: AppState) -> str {
+    if s.sessions.get_view(s.active_idx) is .Some(sess) {
+        let md = session_to_markdown(sess)
+        s.last_export_md = md.clone()
+        s.status = "Exported (${md.len()} bytes)"
+        move md
+    } else {
+        ""
+    }
+}
+
+pub fn AppState.push_message(mut s: AppState, role: MessageRole, text: str) {
+    if s.active_idx < s.sessions.len() {
+        s.sessions[s.active_idx].messages.push(MessageEntry { role, text: text.clone() })
+    }
+}
+
+pub fn AppState.push_transcript(mut s: AppState, speaker: Speaker, text: str) {
+    let cleaned = clean_transcript_text(text)
+    if cleaned.is_empty() {
+        return
+    }
+    if s.active_idx < s.sessions.len() {
+        s.sessions[s.active_idx].transcript.push(TranscriptEntry { speaker, text: cleaned })
+    }
+    s.pending_save_sessions = true
+    s.status = "Added ${speaker.label()} line"
+}
+
+pub fn AppState.load_settings_inputs(mut s: AppState) {
+    s.api_key_input.set_text(s.cfg.active_api_key())
+    s.model_input.set_text(s.cfg.active_model())
+    s.system_prompt_input.set_text(s.cfg.system_prompt.clone())
+}
+
+pub fn AppState.load_notes_input(mut s: AppState) {
+    if s.sessions.get_view(s.active_idx) is .Some(sess) {
+        s.notes_input.set_text(sess.context.clone())
+    }
+}
+
+priv fn mask_key(key: str) -> str {
+    let k = key.trim()
+    if k.is_empty() {
+        "unset"
+    } else if k.len() <= 8 {
+        "set (****)"
+    } else {
+        let tail = k[k.len() - 4..k.len()]
+        "set (****$tail)"
+    }
+}
+
+priv fn mask_input_chars(s: str) -> str {
+    let n = s.len()
+    let out = ""
+    for _ in 0..n {
+        out.push("*")
+    }
+    move out
+}
+
+priv fn bool_badge(ok: bool) -> str {
+    if ok { "yes" } else { "no" }
+}
+
+priv fn opt_label(val: Option<str>) -> str {
+    match val {
+        .Some(v) => v.clone()
+        .None => "none"
+    }
+}
+
+priv fn secondary_btn(th: tui.Theme, width: tui.Sizing = .Hug) -> tui.ButtonOptions {
+    tui.ButtonOptions {
+        foreground: th.text.foreground
+        background: th.raised
+        width
+        padding: tui.Insets.x(1)
+        emphasis: .Secondary
+    }
+}
+
+priv fn primary_btn(th: tui.Theme, width: tui.Sizing = .Hug) -> tui.ButtonOptions {
+    tui.ButtonOptions {
+        foreground: th.accent.foreground
+        background: th.selected
+        width
+        padding: tui.Insets.x(1)
+        bold: true
+        emphasis: .Primary
+    }
+}
+
+priv fn icon_btn(th: tui.Theme) -> tui.ButtonOptions {
+    tui.ButtonOptions {
+        foreground: th.text.foreground
+        background: th.raised
+        width: .fixed(1)
+        padding: tui.Insets.zero()
+        emphasis: .Secondary
+    }
+}
+
+/// Pure state transition handler for UI messages (safe for headless `TestApp` tests).
+pub fn update(mut s: AppState, move msg: Msg) -> tui.Action {
+    match msg {
+        .QuitApp => .Quit
+        .NewMeeting => {
+            let next_num = next_meeting_num(s.sessions)
+            s.sessions.push(MeetingSession.new("meeting-$next_num", "Meeting $next_num"))
+            s.active_idx = s.sessions.len() - 1
+            s.load_notes_input()
+            s.pending_save_sessions = true
+            s.status = "Created Meeting $next_num"
+            .Redraw
+        }
+        .SelectMeeting(idx) => {
+            if idx < s.sessions.len() {
+                s.active_idx = idx
+                s.load_notes_input()
+                s.status = "Switched to ${s.active_session_title()}"
+            }
+            .Redraw
+        }
+        .CycleMeeting => {
+            if s.sessions.len() > 1 {
+                s.active_idx = (s.active_idx + 1) % s.sessions.len()
+                s.load_notes_input()
+                s.status = "Switched to ${s.active_session_title()}"
+            }
+            .Redraw
+        }
+        .OpenRename(idx) => {
+            if !s.settings_open {
+                if s.sessions.get_view(idx) is .Some(sess) {
+                    s.rename_target_idx = idx
+                    s.rename_input.set_text(sess.title.clone())
+                    s.rename_open = true
+                    s.focused_field = .Rename
+                }
+            }
+            .Redraw
+        }
+        .ConfirmRename => {
+            let name = s.rename_input.text().trim()
+            if name.is_empty() {
+                s.status = "Enter a meeting name"
+                return .Redraw
+            }
+            if s.rename_target_idx < s.sessions.len() {
+                s.sessions[s.rename_target_idx].title = name.clone()
+                s.pending_save_sessions = true
+                s.status = "Renamed to $name"
+            }
+            s.rename_open = false
+            s.focused_field = .None
+            .Redraw
+        }
+        .CancelRename => {
+            s.rename_open = false
+            s.focused_field = .None
+            .Redraw
+        }
+        .RemoveMeeting(idx) => {
+            if s.sessions.len() <= 1 {
+                s.status = "Cannot remove the only meeting"
+                return .Redraw
+            }
+            if idx < s.sessions.len() {
+                let removed_title = if s.sessions.get_view(idx) is .Some(sess) { sess.title.clone() } else { "Meeting" }
+                let _ = try { s.sessions.remove(idx)? } catch {
+                    std.NotFound {} => { return .Redraw }
+                }
+                if idx < s.active_idx {
+                    s.active_idx -= 1
+                } else if s.active_idx >= s.sessions.len() {
+                    s.active_idx = s.sessions.len() - 1
+                }
+                s.rename_open = false
+                s.focused_field = .None
+                s.load_notes_input()
+                s.pending_save_sessions = true
+                s.status = "Removed $removed_title"
+            }
+            .Redraw
+        }
+        .ToggleLeftPanel => {
+            s.show_left_panel = !s.show_left_panel
+            .Redraw
+        }
+        .ToggleRightPanel => {
+            s.show_right_panel = !s.show_right_panel
+            .Redraw
+        }
+        .RunQuickAction(idx) => {
+            let actions = quick_actions()
+            if actions.get_view(idx) is .Some(a) {
+                let p = a.prompt.clone()
+                s.push_message(.User, p.clone())
+                s.pending_prompt = p
+                s.pending_save_sessions = true
+                s.status = "Running: ${a.label}"
+            }
+            .Redraw
+        }
+        .SendPrompt => {
+            let text = s.prompt_input.text().trim()
+            if text.is_empty() {
+                s.status = "Type a question first"
+                return .Redraw
+            }
+            s.prompt_input.clear()
+            s.push_message(.User, text.clone())
+            s.pending_prompt = text
+            s.pending_save_sessions = true
+            s.status = "Sending to ${s.cfg.active_provider.label()}..."
+            .Redraw
+        }
+        .AddTranscript => {
+            let line = s.transcript_input.text()
+            if line.trim().is_empty() {
+                s.status = "Enter transcript text first"
+                return .Redraw
+            }
+            s.push_transcript(s.speaker, line)
+            s.transcript_input.clear()
+            .Redraw
+        }
+        .ToggleSpeaker => {
+            s.speaker = s.speaker.toggle()
+            s.status = "Speaker: ${s.speaker.label()}"
+            .Redraw
+        }
+        .ToggleContextTab => {
+            s.context_tab = if s.context_tab == 0 { 1 } else { 0 }
+            .Redraw
+        }
+        .ClearTranscript => {
+            if s.active_idx < s.sessions.len() {
+                s.sessions[s.active_idx].transcript = []
+                s.sessions[s.active_idx].messages = []
+            }
+            s.pending_save_sessions = true
+            s.status = "Cleared transcript and chat"
+            .Redraw
+        }
+        .ExportMarkdown => {
+            let _ = s.export_active_markdown()
+            s.pending_export = true
+            .Redraw
+        }
+        .OpenSettings => {
+            s.load_settings_inputs()
+            s.settings_open = true
+            s.focused_field = .None
+            .Redraw
+        }
+        .CloseSettings => {
+            s.settings_open = false
+            s.focused_field = .None
+            .Redraw
+        }
+        .ToggleProvider => {
+            s.cfg.set_active_key(s.api_key_input.text())
+            s.cfg.set_active_model(s.model_input.text())
+            s.cfg.active_provider = s.cfg.active_provider.next()
+            s.load_settings_inputs()
+            s.status = "Provider: ${s.cfg.active_provider.label()}"
+            .Redraw
+        }
+        .ToggleSttMode => {
+            s.cfg.stt_mode = s.cfg.stt_mode.toggle()
+            s.status = "STT: ${s.cfg.stt_mode.label()}"
+            .Redraw
+        }
+        .ChunkDec => {
+            if s.cfg.chunk_seconds > 3 {
+                s.cfg.chunk_seconds -= 1
+            }
+            .Redraw
+        }
+        .ChunkInc => {
+            if s.cfg.chunk_seconds < 15 {
+                s.cfg.chunk_seconds += 1
+            }
+            .Redraw
+        }
+        .SaveSettings => {
+            s.cfg.set_active_key(s.api_key_input.text())
+            s.cfg.set_active_model(s.model_input.text())
+            s.cfg.system_prompt = s.system_prompt_input.text().trim()
+            if s.active_idx < s.sessions.len() {
+                s.sessions[s.active_idx].context = s.notes_input.text()
+            }
+            s.cfg = move s.cfg.normalized()
+            s.settings_open = false
+            s.focused_field = .None
+            s.pending_save_config = true
+            s.status = "Settings saved (${s.cfg.active_provider.label()})"
+            .Redraw
+        }
+    }
+}
+
+/// Apply host side effects requested by `update` (persistence, Markdown export, curl AI request).
+pub fn flush_effects(mut s: AppState) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if s.pending_save_config {
+        s.pending_save_config = false
+        save_config(s.cfg) catch {
+            std.sys.IoError { .. } => s.status = "Failed to save config"
+        }
+    }
+    if s.pending_save_sessions {
+        s.pending_save_sessions = false
+        save_sessions(s.sessions) catch {
+            std.sys.IoError { .. } => s.status = "Failed to save sessions"
+        }
+    }
+    if s.pending_export {
+        s.pending_export = false
+        if s.sessions.get_view(s.active_idx) is .Some(sess) {
+            let dir = data_dir()
+            let out_path = "$dir/${sess.id}.md"
+            std.sys.Fs.make_dir_all(dir) catch {
+                std.sys.IoError { .. } => {
+                    s.status = "Export failed (mkdir)"
+                    return
+                }
+            }
+            export_session_file(sess, out_path) catch {
+                std.sys.IoError { .. } => {
+                    s.status = "Export failed"
+                    return
+                }
+            }
+            s.status = "Exported to $out_path"
+        }
+    }
+    if !s.pending_prompt.is_empty() {
+        let prompt = s.pending_prompt.clone()
+        s.pending_prompt = ""
+        let sys_prompt = s.active_system_prompt()
+        let history: Vec<MessageEntry> = if s.sessions.get_view(s.active_idx) is .Some(sess) {
+            sess.messages.clone()
+        } else {
+            []
+        }
+        let reply = ask_ai(s.cfg, sys_prompt, history, prompt, "") catch {
+            AiError { message } => {
+                s.push_message(.Error, message.clone())
+                s.status = "Request error"
+                return
+            }
+        }
+        s.push_message(.Model, reply)
+        s.status = "Ready (${s.cfg.active_provider.label()})"
+        save_sessions(s.sessions) catch {
+            std.sys.IoError { .. } => s.status = "Reply received (save failed)"
+        }
+    }
+}
+
+priv fn dispatch_focused_key(mut s: AppState, key: tui.KeyEvent) -> tui.Action {
+    let act = match s.focused_field {
+        .Prompt => s.prompt_input.handle_key(key)
+        .Transcript => s.transcript_input.handle_key(key)
+        .Notes => s.notes_input.handle_key(key)
+        .Rename => s.rename_input.handle_key(key)
+        .ApiKey => s.api_key_input.handle_key(key)
+        .Model => s.model_input.handle_key(key)
+        .SystemPrompt => s.system_prompt_input.handle_key(key)
+        .None => return .None
+    }
+    match act {
+        .Submit => match s.focused_field {
+            .Prompt => update(mut s, .SendPrompt)
+            .Transcript => update(mut s, .AddTranscript)
+            .Notes => {
+                if s.active_idx < s.sessions.len() {
+                    s.sessions[s.active_idx].context = s.notes_input.text()
+                    s.pending_save_sessions = true
+                }
+                s.status = "Notes updated"
+                .Redraw
+            }
+            .Rename => update(mut s, .ConfirmRename)
+            .ApiKey | .Model | .SystemPrompt => update(mut s, .SaveSettings)
+            .None => .Redraw
+        }
+        .Changed => {
+            if s.focused_field == .Notes && s.active_idx < s.sessions.len() {
+                s.sessions[s.active_idx].context = s.notes_input.text()
+                s.pending_save_sessions = true
+            }
+            .Redraw
+        }
+        .Cancel => {
+            if s.rename_open {
+                update(mut s, .CancelRename)
+            } else if s.settings_open {
+                update(mut s, .CloseSettings)
+            } else {
+                .None
+            }
+        }
+        .None => .Redraw
+    }
+}
+
+priv fn dispatch_focused_paste(mut s: AppState, text: str) -> tui.Action {
+    let changed = match s.focused_field {
+        .Prompt => s.prompt_input.paste(text)
+        .Transcript => s.transcript_input.paste(text)
+        .Notes => s.notes_input.paste(text)
+        .Rename => s.rename_input.paste(text)
+        .ApiKey => s.api_key_input.paste(text)
+        .Model => s.model_input.paste(text)
+        .SystemPrompt => s.system_prompt_input.paste(text)
+        .None => return .None
+    }
+    if changed {
+        if s.focused_field == .Notes && s.active_idx < s.sessions.len() {
+            s.sessions[s.active_idx].context = s.notes_input.text()
+            s.pending_save_sessions = true
+        }
+        .Redraw
+    } else {
+        .None
+    }
+}
+
+/// Route unhandled key and bracketed-paste events to the focused text input or global shortcuts.
+pub fn handle_input_event(mut s: AppState, ev: terminal.Event, rx: [u8]) -> tui.Action {
+    if ev is terminal.Event.Paste { span } {
+        let start = span.off.to_u64()
+        let end = start + span.len.to_u64()
+        if end <= rx.len() && end > start {
+            let text = std.text.from_utf8_lossy(rx[start..end])
+            return dispatch_focused_paste(mut s, text)
+        }
+        return .None
+    }
+    if ev is terminal.Event.Key { code, mods, kind } {
+        if kind != terminal.KEY_PRESS && kind != terminal.KEY_REPEAT {
+            return .None
+        }
+        let has_ctrl = (mods & terminal.MOD_CTRL) != 0
+        let has_alt = (mods & terminal.MOD_ALT) != 0
+
+        // Let Ctrl+C exit cleanly via tui.run default behavior.
+        if has_ctrl && !has_alt && (code == 'c' || code == 'C') {
+            return .None
+        }
+
+        // Global Ctrl shortcuts work even while editing inside a text input box.
+        if has_ctrl && !has_alt {
+            if code == 'q' || code == 'Q' { return .Quit }
+            if code == 's' || code == 'S' {
+                if s.settings_open { return update(mut s, .CloseSettings) }
+                return update(mut s, .OpenSettings)
+            }
+            if !s.settings_open && !s.rename_open {
+                if code == 'n' || code == 'N' { return update(mut s, .NewMeeting) }
+                if code == 'r' || code == 'R' { return update(mut s, .OpenRename(s.active_idx)) }
+                if code == '[' { return update(mut s, .ToggleLeftPanel) }
+                if code == ']' { return update(mut s, .ToggleRightPanel) }
+                if code == 't' || code == 'T' { return update(mut s, .ToggleContextTab) }
+                if code == 'e' || code == 'E' { return update(mut s, .ExportMarkdown) }
+            }
+        }
+
+        // When a text box holds focus, forward typing/editing keys straight to it.
+        if s.focused_field != .None {
+            return dispatch_focused_key(mut s, tui.KeyEvent { code, mods, kind })
+        }
+
+        if code == terminal.KEY_ESCAPE {
+            if s.rename_open {
+                return update(mut s, .CancelRename)
+            }
+            if s.settings_open {
+                return update(mut s, .CloseSettings)
+            }
+            return .None
+        }
+        if mods == 0 {
+            if code == 'q' && !s.settings_open && !s.rename_open { return .Quit }
+            if code == 's' && !s.rename_open {
+                if s.settings_open { return update(mut s, .CloseSettings) }
+                return update(mut s, .OpenSettings)
+            }
+            if !s.settings_open && !s.rename_open {
+                if code == 'n' { return update(mut s, .NewMeeting) }
+                if code == 'r' { return update(mut s, .OpenRename(s.active_idx)) }
+                if code == '[' { return update(mut s, .ToggleLeftPanel) }
+                if code == ']' { return update(mut s, .ToggleRightPanel) }
+                if code == 't' { return update(mut s, .ToggleContextTab) }
+                if code == 'e' { return update(mut s, .ExportMarkdown) }
+                if code == 'c' { return update(mut s, .ClearTranscript) }
+                if code == '1' { return update(mut s, .RunQuickAction(0)) }
+                if code == '2' { return update(mut s, .RunQuickAction(1)) }
+                if code == '3' { return update(mut s, .RunQuickAction(2)) }
+                if code == '4' { return update(mut s, .RunQuickAction(3)) }
+                if code == '5' { return update(mut s, .RunQuickAction(4)) }
+            }
+        }
+    }
+    .None
+}
+
+/// Backward-compatible key-only entry point for callers without a paste buffer.
+pub fn on_key(mut s: AppState, ev: terminal.Event) -> tui.Action {
+    let empty: [u8; 0] = []
+    handle_input_event(mut s, ev, empty)
+}
+
+priv fn qa_short_label(id: str, fallback: str) -> str {
+    if id == "reply" { return "Reply" }
+    if id == "ask" { return "Ask" }
+    if id == "summarize" { return "Summarize" }
+    if id == "explain" { return "Explain" }
+    if id == "actions" { return "Actions" }
+    fallback.clone()
+}
+
+/// Render a masked single-line input box for secrets while preserving exact caret column math.
+priv fn masked_secret_input(
+    mut v: tui.View<Msg>,
+    key: str,
+    mut state: tui.TextInputState,
+    placeholder: str,
+    th: tui.Theme,
+) {
+    let focused = v.is_focused(v.child_id(key))
+    let (cx, cy) = state.cursor_coords()
+    let empty = state.is_empty()
+    let border_color = if focused { th.border_focus } else { th.border }
+    let opts = tui.InputOptions {
+        width: .Fill
+        height: .fixed(3)
+        foreground: th.text.foreground
+        background: th.sunken
+        border_color
+        placeholder_color: th.faint.foreground
+        border: .Rounded
+        cursor_col: cx.to_u32()
+        cursor_row: cy.to_u32()
+        is_placeholder: empty
+    }
+    if empty {
+        v.input_box(key, placeholder, opts)
+    } else {
+        let masked = mask_input_chars(state.text())
+        v.input_box(key, masked, opts)
+    }
+}
+
+priv fn draw_assistant_panel(mut s: AppState, mut v: tui.View<Msg>, th: tui.Theme, compact: bool) {
+    let actions = quick_actions()
+    tui.kit.panel(mut v, "assistant", "Assistant", tui.Box { width: .Fill, height: .Fill, border: .Rounded, gap: 0 }) { mut v =>
+        if compact {
+            v.col_keyed("quick-actions", width: .Fill, height: .fixed(2), gap: 0) { mut v =>
+                v.row_keyed("qa-row-1", width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+                    for i in 0..3 {
+                        if actions.get_view(i) is .Some(a) {
+                            let num = i + 1
+                            let lbl = qa_short_label(a.id, a.label)
+                            v.button("qa-$i", "$num:$lbl", .RunQuickAction(i), secondary_btn(th))
+                        }
+                    }
+                }
+                v.row_keyed("qa-row-2", width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+                    for i in 3..actions.len() {
+                        if actions.get_view(i) is .Some(a) {
+                            let num = i + 1
+                            let lbl = qa_short_label(a.id, a.label)
+                            v.button("qa-$i", "$num:$lbl", .RunQuickAction(i), secondary_btn(th))
+                        }
+                    }
+                }
+            }
+        } else {
+            v.row_keyed("quick-actions", width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+                for i in 0..actions.len() {
+                    if actions.get_view(i) is .Some(a) {
+                        let num = i + 1
+                        let lbl = qa_short_label(a.id, a.label)
+                        v.button("qa-$i", "[$num] $lbl", .RunQuickAction(i), secondary_btn(th))
+                    }
+                }
+            }
+        }
+        v.divider(foreground: th.border)
+        v.col_keyed("messages", width: .Fill, height: .Fill, gap: 0) { mut v =>
+            if s.sessions.get_view(s.active_idx) is .Some(sess) {
+                if sess.messages.len() == 0 {
+                    v.spacer(.Fill, .Fill)
+                } else {
+                    let total = sess.messages.len()
+                    let start = if total > 10 { total - 10 } else { 0 }
+                    for i in start..total {
+                        if sess.messages.get_view(i) is .Some(m) {
+                            let (tag, fg) = match m.role {
+                                .User => ("You", th.accent.foreground)
+                                .Model => ("Latent", th.text.foreground)
+                                .Error => ("Error", th.danger.foreground)
+                            }
+                            v.text("$tag: ${m.text}", foreground: fg, wrap: true)
+                        }
+                    }
+                }
+            }
+        }
+        v.divider(foreground: th.border)
+        v.row_keyed("composer", width: .Fill, height: .fixed(3), gap: 1, align: .Center) { mut v =>
+            let pid = v.child_id("prompt-input")
+            tui.text_input_themed(
+                mut v,
+                "prompt-input",
+                mut s.prompt_input,
+                "Ask Latent about the meeting...",
+                tui.TextInputOptions { width: .Fill, height: .fixed(3), border: .Rounded },
+            )
+            if v.is_focused(pid) {
+                s.focused_field = .Prompt
+            }
+            v.button("send-btn", "Send", .SendPrompt, primary_btn(th))
+        }
+    }
+}
+
+priv fn draw_context_panel(mut s: AppState, mut v: tui.View<Msg>, th: tui.Theme, width: u16) {
+    tui.kit.panel(mut v, "context", "Context", tui.Box { width: .fixed(width), height: .Fill, border: .Rounded, gap: 0 }) { mut v =>
+        let tab_items: Vec<tui.kit.TabItem> = [
+            tui.kit.TabItem { label: "Transcript" }
+            tui.kit.TabItem { label: "Notes" }
+        ]
+        v.row_keyed("ctx-header", width: .Fill, height: .fixed(1), gap: 1, align: .Center) { mut v =>
+            tui.kit.tabs(mut v, "ctx-tabs", tab_items, s.context_tab)
+            v.spacer(.Fill, .fixed(1))
+            v.button("collapse-right", "→", .ToggleRightPanel, icon_btn(th))
+        }
+        v.row_keyed("ctx-btns", width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+            v.button("tab-toggle", "Switch", .ToggleContextTab, secondary_btn(th))
+            v.button("spk-toggle", s.speaker.label(), .ToggleSpeaker, secondary_btn(th))
+            v.button("clear-btn", "Clear", .ClearTranscript, secondary_btn(th))
+        }
+        v.divider(foreground: th.border)
+        if s.context_tab == 0 {
+            v.col_keyed("transcript-list", width: .Fill, height: .Fill, gap: 0) { mut v =>
+                if s.sessions.get_view(s.active_idx) is .Some(sess) {
+                    if sess.transcript.len() == 0 {
+                        v.spacer(.Fill, .fixed(1))
+                        v.text("No transcript lines yet.", foreground: th.quiet.foreground)
+                        v.text("Add a speaker line below.", foreground: th.quiet.foreground)
+                        v.spacer(.Fill, .Fill)
+                    } else {
+                        let total = sess.transcript.len()
+                        let start = if total > 12 { total - 12 } else { 0 }
+                        for i in start..total {
+                            if sess.transcript.get_view(i) is .Some(entry) {
+                                v.text("${entry.speaker.label()}: ${entry.text}", wrap: true)
+                            }
+                        }
+                    }
+                }
+            }
+            v.row_keyed("tr-add", width: .Fill, height: .fixed(3), gap: 1, align: .Center) { mut v =>
+                let tid = v.child_id("transcript-input")
+                tui.text_input_themed(
+                    mut v,
+                    "transcript-input",
+                    mut s.transcript_input,
+                    "${s.speaker.label()} line...",
+                    tui.TextInputOptions { width: .Fill, height: .fixed(3), border: .Rounded },
+                )
+                if v.is_focused(tid) {
+                    s.focused_field = .Transcript
+                }
+                v.button("tr-add-btn", "Add", .AddTranscript, primary_btn(th))
+            }
+        } else {
+            v.col_keyed("notes-pane", width: .Fill, height: .Fill, gap: 0) { mut v =>
+                v.spacer(.Fill, .fixed(1))
+                v.text("Meeting agenda & notes:", foreground: th.quiet.foreground)
+                let nid = v.child_id("notes-input")
+                tui.text_input_themed(
+                    mut v,
+                    "notes-input",
+                    mut s.notes_input,
+                    "Agenda, goals, attendees...",
+                    tui.TextInputOptions { width: .Fill, height: .fixed(3), border: .Rounded },
+                )
+                if v.is_focused(nid) {
+                    s.focused_field = .Notes
+                }
+                v.spacer(.Fill, .Fill)
+                v.button("export-btn", "Export Markdown", .ExportMarkdown, secondary_btn(th, .Fill))
+            }
+        }
+    }
+}
+
+/// Render the full responsive Latent workspace and optional Settings modal.
+pub fn draw(mut s: AppState, mut v: tui.View<Msg>) {
+    s.focused_field = .None
+    let th = v.theme()
+    let vw = v.width()
+    let vh = v.height()
+    let wide = vw >= 104
+    let show_left = wide && s.show_left_panel
+    let show_right = vw >= 76 && s.show_right_panel
+
+    let title = "Latent · ${s.active_session_title()}"
+    let right = s.status
+
+    v.col_keyed("root", width: .Fill, height: .Fill, gap: 0) { mut v =>
+        tui.kit.status_bar(mut v, "header", title, right)
+
+        if !show_left || !show_right {
+            v.row_keyed("compact-bar", width: .Fill, height: .fixed(1), gap: 1, background: th.sunken, padding: .x(1)) { mut v =>
+                if !show_left {
+                    if wide {
+                        v.button("expand-left", "→", .ToggleLeftPanel, icon_btn(th))
+                    }
+                    v.button("new-meeting-sm", "+ New", .NewMeeting, primary_btn(th))
+                    v.button("cycle-meeting", "${s.active_session_title()} (${s.sessions.len()})", .CycleMeeting, secondary_btn(th))
+                    v.button("rename-sm", "✎", .OpenRename(s.active_idx), icon_btn(th))
+                    v.button("remove-sm", "×", .RemoveMeeting(s.active_idx), icon_btn(th))
+                }
+                v.spacer(.Fill, .fixed(1))
+                if vw >= 76 && !show_right {
+                    v.button("expand-right", "←", .ToggleRightPanel, icon_btn(th))
+                }
+                if !show_left {
+                    v.button("open-settings-sm", "Settings", .OpenSettings, secondary_btn(th))
+                }
+            }
+        }
+
+        v.row_keyed("main", width: .Fill, height: .Fill, gap: 1) { mut v =>
+            if show_left {
+                // Left sidebar: meetings
+                tui.kit.panel(mut v, "meetings", "Meetings", tui.Box { width: .fixed(26), height: .Fill, border: .Rounded, gap: 0 }) { mut v =>
+                    v.row_keyed("meetings-head", width: .Fill, height: .fixed(1), gap: 1, align: .Center) { mut v =>
+                        v.button("new-meeting", "+ New Meeting", .NewMeeting, primary_btn(th, .Fill))
+                        v.button("collapse-left", "←", .ToggleLeftPanel, icon_btn(th))
+                    }
+                    v.divider(foreground: th.border)
+                    let count = s.sessions.len()
+                    for i in 0..count {
+                        if s.sessions.get_view(i) is .Some(sess) {
+                            let marker = if i == s.active_idx { "▸ " } else { "  " }
+                            let label = "$marker${sess.title}"
+                            let opts = if i == s.active_idx { primary_btn(th, .Fill) } else { secondary_btn(th, .Fill) }
+                            v.row_keyed("sess-row-$i", width: .Fill, height: .fixed(1), gap: 0, align: .Center) { mut v =>
+                                v.button("sess-$i", label, .SelectMeeting(i), opts)
+                                v.button("sess-rename-$i", "✎", .OpenRename(i), icon_btn(th))
+                                v.button("sess-remove-$i", "×", .RemoveMeeting(i), icon_btn(th))
+                            }
+                        }
+                    }
+                    v.spacer(.Fill, .Fill)
+                    v.divider(foreground: th.border)
+                    v.text("Key: ${mask_key(s.cfg.active_api_key())}", foreground: th.quiet.foreground)
+                    v.text("Display: ${s.runtime.session_type}", foreground: th.quiet.foreground)
+                    v.button("open-settings", "Settings", .OpenSettings, secondary_btn(th, .Fill))
+                }
+            }
+
+            draw_assistant_panel(mut s, mut v, th, vw < 130)
+
+            if show_right {
+                let right_w: u16 = if wide { 34 } else { 28 }
+                draw_context_panel(mut s, mut v, th, right_w)
+            }
+        }
+
+        let hints: Vec<tui.kit.KeyHint> = if wide {
+            [
+                tui.kit.KeyHint { key: "Tab", label: "Focus" }
+                tui.kit.KeyHint { key: "Enter", label: "Send" }
+                tui.kit.KeyHint { key: "Ctrl+S", label: "Settings" }
+                tui.kit.KeyHint { key: "Ctrl+N", label: "New" }
+                tui.kit.KeyHint { key: "Ctrl+T", label: "Tab" }
+                tui.kit.KeyHint { key: "Ctrl+E", label: "Export" }
+                tui.kit.KeyHint { key: "Ctrl+Q", label: "Quit" }
+            ]
+        } else {
+            [
+                tui.kit.KeyHint { key: "Tab", label: "Focus" }
+                tui.kit.KeyHint { key: "Enter", label: "Send" }
+                tui.kit.KeyHint { key: "^S", label: "Settings" }
+                tui.kit.KeyHint { key: "^N", label: "New" }
+                tui.kit.KeyHint { key: "^T", label: "Tab" }
+                tui.kit.KeyHint { key: "^Q", label: "Quit" }
+            ]
+        }
+        tui.kit.key_hints(mut v, "hints", hints)
+    }
+
+    if s.rename_open {
+        let modal_w: u16 = if vw > 52 { 48 } else if vw > 4 { vw - 4 } else { vw }
+        tui.kit.modal(
+            mut v,
+            "rename-modal",
+            "Rename Meeting",
+            tui.Overlay {
+                width: .fixed(modal_w)
+                height: .fixed(9)
+                gap: 0
+                padding: tui.Insets.x(1)
+                backdrop: true
+                backdrop_alpha: 120
+            },
+        ) { mut v =>
+            v.text("New name:", foreground: th.quiet.foreground)
+            let rid = v.child_id("rename-input")
+            tui.text_input_themed(
+                mut v,
+                "rename-input",
+                mut s.rename_input,
+                "Meeting name...",
+                tui.TextInputOptions { width: .Fill, height: .fixed(3), border: .Rounded },
+            )
+            if v.is_focused(rid) {
+                s.focused_field = .Rename
+            }
+            v.spacer(.Fill, .Fill)
+            v.row_keyed("rename-actions", width: .Fill, height: .fixed(1), gap: 2, align: .Center) { mut v =>
+                v.spacer(.Fill, .fixed(1))
+                v.button("rename-cancel", "Cancel (Esc)", .CancelRename, secondary_btn(th))
+                v.button("rename-save", "Save", .ConfirmRename, primary_btn(th))
+            }
+        }
+    }
+
+    if s.settings_open {
+        let modal_w: u16 = if vw > 72 { 68 } else if vw > 4 { vw - 4 } else { vw }
+        let modal_h: u16 = if vh > 26 { 24 } else if vh > 2 { vh - 2 } else { vh }
+        tui.kit.modal(
+            mut v,
+            "settings-modal",
+            "Latent Settings",
+            tui.Overlay {
+                width: .fixed(modal_w)
+                height: .fixed(modal_h)
+                gap: 0
+                padding: tui.Insets.x(1)
+                backdrop: true
+                backdrop_alpha: 120
+            },
+        ) { mut v =>
+            v.row_keyed("set-prov", width: .Fill, height: .fixed(1), gap: 2, align: .Center) { mut v =>
+                v.text("Provider: ${s.cfg.active_provider.label()}", bold: true)
+                v.spacer(.Fill, .fixed(1))
+                v.button("prov-toggle", "Switch", .ToggleProvider, secondary_btn(th))
+            }
+            v.text("API Key (${mask_key(s.api_key_input.text())}):", foreground: th.quiet.foreground)
+            let aid = v.child_id("api-key-input")
+            masked_secret_input(mut v, "api-key-input", mut s.api_key_input, "Enter API key...", th)
+            if v.is_focused(aid) {
+                s.focused_field = .ApiKey
+            }
+            v.text("Model ID:", foreground: th.quiet.foreground)
+            let mid = v.child_id("model-input")
+            tui.text_input_themed(
+                mut v,
+                "model-input",
+                mut s.model_input,
+                s.cfg.active_provider.default_model(),
+                tui.TextInputOptions { width: .Fill, height: .fixed(3), border: .Rounded },
+            )
+            if v.is_focused(mid) {
+                s.focused_field = .Model
+            }
+            v.text("System Prompt (blank = default):", foreground: th.quiet.foreground)
+            let spid = v.child_id("system-prompt-input")
+            tui.text_input_themed(
+                mut v,
+                "system-prompt-input",
+                mut s.system_prompt_input,
+                "Custom instructions...",
+                tui.TextInputOptions { width: .Fill, height: .fixed(3), border: .Rounded },
+            )
+            if v.is_focused(spid) {
+                s.focused_field = .SystemPrompt
+            }
+            v.row_keyed("set-stt", width: .Fill, height: .fixed(1), gap: 1, align: .Center) { mut v =>
+                v.text("STT: ${s.cfg.stt_mode.label()}")
+                v.spacer(.Fill, .fixed(1))
+                v.button("stt-toggle", "Toggle", .ToggleSttMode, secondary_btn(th))
+            }
+            v.row_keyed("set-chunk", width: .Fill, height: .fixed(1), gap: 1, align: .Center) { mut v =>
+                v.text("Chunk interval: ${s.cfg.chunk_seconds}s")
+                v.button("chunk-dec", "-", .ChunkDec, secondary_btn(th))
+                v.button("chunk-inc", "+", .ChunkInc, secondary_btn(th))
+            }
+            v.divider(foreground: th.border)
+            v.text("Linux: ${s.runtime.os_name} (${s.runtime.session_type}) · pactl=${bool_badge(s.runtime.pactl_available)} parec=${bool_badge(s.runtime.parec_available)}", foreground: th.quiet.foreground)
+            v.text("Tools: whisper=${opt_label(s.runtime.whisper_bin)} · capture=${opt_label(s.runtime.capture_tool)}", foreground: th.quiet.foreground)
+            v.spacer(.Fill, .Fill)
+            v.row_keyed("set-actions", width: .Fill, height: .fixed(1), gap: 2, align: .Center) { mut v =>
+                v.spacer(.Fill, .fixed(1))
+                v.button("set-cancel", "Close (Esc)", .CloseSettings, secondary_btn(th))
+                v.button("set-save", "Save Settings", .SaveSettings, primary_btn(th))
+            }
+        }
+    }
+}

@@ -93,6 +93,7 @@ out/
 
 # Build output
 dist/
+target/
 
 # Rust / Tauri
 /target/
@@ -102,3 +103,8 @@ src-tauri/target/
 *.wasm
 *.pdb
 *.d.ts
+
+# Blood build & cache artifacts
+.blood/
+/latent-bin
+vendor/

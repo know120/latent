@@ -1,0 +1,71 @@
+namespace latent
+
+/// Pick the best available screenshot tool for the active Linux display session.
+pub fn pick_capture_tool(
+    session_type: str,
+    has_grim: bool,
+    has_scrot: bool,
+    has_gnome: bool,
+    has_import: bool,
+) -> Option<str> {
+    if session_type == "wayland" {
+        if has_grim { return .Some("grim") }
+        if has_gnome { return .Some("gnome-screenshot") }
+        if has_scrot { return .Some("scrot") }
+        if has_import { return .Some("import") }
+        .None
+    } else {
+        if has_scrot { return .Some("scrot") }
+        if has_gnome { return .Some("gnome-screenshot") }
+        if has_import { return .Some("import") }
+        if has_grim { return .Some("grim") }
+        .None
+    }
+}
+
+/// Validate the 8-byte PNG magic header.
+pub fn is_valid_png(bytes: [u8]) -> bool {
+    bytes.len() >= 8 &&
+        bytes[0] == 137 &&
+        bytes[1] == 80 &&
+        bytes[2] == 78 &&
+        bytes[3] == 71 &&
+        bytes[4] == 13 &&
+        bytes[5] == 10 &&
+        bytes[6] == 26 &&
+        bytes[7] == 10
+}
+
+/// Detect the best screenshot tool available on this Linux host.
+pub fn detect_capture_tool(session_type: str) -> Option<str> needs { std.sys.Process } {
+    pick_capture_tool(
+        session_type,
+        command_exists("grim"),
+        command_exists("scrot"),
+        command_exists("gnome-screenshot"),
+        command_exists("import"),
+    )
+}
+
+/// Probe Linux runtime capabilities (OS, display session, audio & screenshot tools).
+pub fn detect_runtime_info() -> RuntimeInfo needs { std.sys.Env, std.sys.Process } {
+    let os_name = match std.os.target() {
+        .Linux => "linux"
+        .MacOs => "macos"
+        .Windows => "windows"
+        .Wasm => "wasm"
+    }
+    let session_type = std.sys.Env.var("XDG_SESSION_TYPE") ?? (
+        if std.sys.Env.var("WAYLAND_DISPLAY").is_some() { "wayland" }
+        else if std.sys.Env.var("DISPLAY").is_some() { "x11" }
+        else { "unknown" }
+    )
+    RuntimeInfo {
+        os_name
+        session_type
+        pactl_available: command_exists("pactl")
+        parec_available: command_exists("parec")
+        whisper_bin: detect_whisper_bin()
+        capture_tool: detect_capture_tool(session_type)
+    }
+}

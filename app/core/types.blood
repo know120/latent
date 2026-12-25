@@ -1,0 +1,290 @@
+namespace latent
+
+/// Default system instructions tuned for concise, live-call meeting assistance.
+pub const DEFAULT_SYSTEM_PROMPT: str = "You are Latent, a concise real-time meeting assistant running alongside a live call.\nGuidelines:\n- Keep answers brief, scannable, and immediately usable while speaking.\n- Prefer short bullet points and bold key phrases over long paragraphs.\n- When given a meeting transcript or agenda context, ground your response in it.\n- If suggesting what to say, give 1-2 natural, ready-to-speak options."
+
+/// Supported AI providers.
+@derive(Copy, Eq, std.Json)
+pub enum Provider {
+    Google
+    OpenAi
+}
+
+pub fn Provider.id(p: Provider) -> str {
+    match p {
+        .Google => "google"
+        .OpenAi => "openai"
+    }
+}
+
+pub fn Provider.label(p: Provider) -> str {
+    match p {
+        .Google => "Google Gemini"
+        .OpenAi => "OpenAI"
+    }
+}
+
+pub fn Provider.from_id(id: str) -> Provider {
+    if id == "openai" { .OpenAi } else { .Google }
+}
+
+pub fn Provider.default_model(p: Provider) -> str {
+    match p {
+        .Google => "gemini-2.5-flash"
+        .OpenAi => "gpt-4.1-mini"
+    }
+}
+
+pub fn Provider.next(p: Provider) -> Provider {
+    match p {
+        .Google => .OpenAi
+        .OpenAi => .Google
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum SttMode {
+    Cloud
+    Local
+}
+
+pub fn SttMode.label(m: SttMode) -> str {
+    match m {
+        .Cloud => "Cloud (Active AI Provider)"
+        .Local => "Local Offline (whisper-cli)"
+    }
+}
+
+pub fn SttMode.toggle(m: SttMode) -> SttMode {
+    match m {
+        .Cloud => .Local
+        .Local => .Cloud
+    }
+}
+
+@derive(std.Json)
+pub struct ProviderConfig {
+    pub api_key: str = ""
+    pub selected_model: str = ""
+}
+
+@derive(std.Json)
+pub struct AppConfig {
+    pub active_provider: Provider = .Google
+    pub google: ProviderConfig = ProviderConfig { selected_model: "gemini-2.5-flash" }
+    pub openai: ProviderConfig = ProviderConfig { selected_model: "gpt-4.1-mini" }
+    pub always_on_top: bool = false
+    pub bg_opacity: u64 = 85
+    pub include_transcript: bool = true
+    pub system_prompt: str = ""
+    pub stt_mode: SttMode = .Cloud
+    pub whisper_model_path: str = ""
+    pub whisper_bin_path: str = ""
+    pub chunk_seconds: u64 = 6
+}
+
+pub fn AppConfig.default_config() -> AppConfig {
+    AppConfig {}
+}
+
+pub fn AppConfig.active_api_key(c: AppConfig) -> str {
+    match c.active_provider {
+        .Google => c.google.api_key.clone()
+        .OpenAi => c.openai.api_key.clone()
+    }
+}
+
+pub fn AppConfig.active_model(c: AppConfig) -> str {
+    let m = match c.active_provider {
+        .Google => c.google.selected_model.clone()
+        .OpenAi => c.openai.selected_model.clone()
+    }
+    if m.trim().is_empty() { c.active_provider.default_model() } else { move m }
+}
+
+pub fn AppConfig.set_active_key(mut c: AppConfig, key: str) {
+    match c.active_provider {
+        .Google => c.google.api_key = key.trim()
+        .OpenAi => c.openai.api_key = key.trim()
+    }
+}
+
+pub fn AppConfig.set_active_model(mut c: AppConfig, model: str) {
+    let val = model.trim()
+    let resolved = if val.is_empty() { c.active_provider.default_model() } else { val }
+    match c.active_provider {
+        .Google => c.google.selected_model = resolved
+        .OpenAi => c.openai.selected_model = resolved
+    }
+}
+
+pub fn AppConfig.normalized(move c: AppConfig) -> AppConfig {
+    let out = c
+    if out.google.selected_model.trim().is_empty() {
+        out.google.selected_model = "gemini-2.5-flash"
+    }
+    if out.openai.selected_model.trim().is_empty() {
+        out.openai.selected_model = "gpt-4.1-mini"
+    }
+    if out.chunk_seconds < 3 {
+        out.chunk_seconds = 3
+    } else if out.chunk_seconds > 15 {
+        out.chunk_seconds = 15
+    }
+    if out.bg_opacity < 40 {
+        out.bg_opacity = 40
+    } else if out.bg_opacity > 100 {
+        out.bg_opacity = 100
+    }
+    move out
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum MessageRole {
+    User
+    Model
+    Error
+}
+
+@derive(std.Json)
+pub struct MessageEntry {
+    pub role: MessageRole
+    pub text: str
+    pub has_image: bool = false
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum Speaker {
+    You
+    Others
+}
+
+pub fn Speaker.label(s: Speaker) -> str {
+    match s {
+        .You => "You"
+        .Others => "Others"
+    }
+}
+
+pub fn Speaker.toggle(s: Speaker) -> Speaker {
+    match s {
+        .You => .Others
+        .Others => .You
+    }
+}
+
+@derive(std.Json)
+pub struct TranscriptEntry {
+    pub speaker: Speaker
+    pub text: str
+}
+
+@derive(std.Json)
+pub struct MeetingSession {
+    pub id: str
+    pub title: str
+    pub context: str = ""
+    pub transcript: Vec<TranscriptEntry> = []
+    pub messages: Vec<MessageEntry> = []
+}
+
+pub fn MeetingSession.new(id: str, title: str) -> MeetingSession {
+    MeetingSession { id: id.clone(), title: title.clone() }
+}
+
+/// Compute the next unique meeting number from existing `meeting-<N>` IDs.
+pub fn next_meeting_num(sessions: Vec<MeetingSession>) -> u64 {
+    let max_num = sessions.len()
+    for i in 0..sessions.len() {
+        if sessions.get_view(i) is .Some(sess) {
+            if sess.id.starts_with("meeting-") && sess.id.len() > 8 && sess.id.len() <= 17 {
+                let tail = sess.id[8..sess.id.len()]
+                let val: u64 = 0
+                let ok = true
+                for b in std.bytes.of_str(tail) {
+                    if b >= '0' && b <= '9' {
+                        val = val * 10 + (b - '0').to_u64()
+                    } else {
+                        ok = false
+                        break
+                    }
+                }
+                if ok && val > max_num {
+                    max_num = val
+                }
+            }
+        }
+    }
+    max_num + 1
+}
+
+pub fn MeetingSession.transcript_text(s: MeetingSession) -> str {
+    let out = ""
+    for i in 0..s.transcript.len() {
+        if i > 0 {
+            out.push("\n")
+        }
+        let t = s.transcript.get_view(i)
+        if t is .Some(entry) {
+            out.push("${entry.speaker.label()}: ${entry.text}")
+        }
+    }
+    move out
+}
+
+@derive(Copy, Eq)
+pub enum AudioKind {
+    Mic
+    Monitor
+}
+
+pub struct AudioSource {
+    pub id: str
+    pub label: str
+    pub kind: AudioKind
+}
+
+pub struct QuickAction {
+    pub id: str
+    pub label: str
+    pub prompt: str
+}
+
+pub fn quick_actions() -> Vec<QuickAction> {
+    [
+        QuickAction {
+            id: "reply"
+            label: "Suggest a reply"
+            prompt: "Based on the meeting so far, give me 2 concise, natural ways to respond right now."
+        }
+        QuickAction {
+            id: "ask"
+            label: "What should I ask?"
+            prompt: "Suggest 3 sharp, relevant follow-up questions I could ask right now."
+        }
+        QuickAction {
+            id: "summarize"
+            label: "Summarize so far"
+            prompt: "Give a crisp bullet summary of the key points and decisions discussed so far."
+        }
+        QuickAction {
+            id: "explain"
+            label: "Explain last point"
+            prompt: "Briefly explain the most recent technical term or concept raised in plain English."
+        }
+        QuickAction {
+            id: "actions"
+            label: "Action items"
+            prompt: "List concrete action items, owners (if mentioned), and open questions from this meeting."
+        }
+    ]
+}
+
+pub struct RuntimeInfo {
+    pub os_name: str
+    pub session_type: str
+    pub pactl_available: bool
+    pub parec_available: bool
+    pub whisper_bin: Option<str>
+    pub capture_tool: Option<str>
+}

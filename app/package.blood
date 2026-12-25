@@ -1,0 +1,10 @@
+Package {
+    name: "latent"
+    version: "0.3.0"
+    entry: "latent.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "tui", caps: [.Env], allow_ffi: true }
+        Dep { name: "ui", allow_ffi: true }
+    ]
+}
