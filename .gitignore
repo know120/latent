@@ -96,6 +96,7 @@ dist/
 target/
 
 # Rust / Tauri
+/target/
 src-tauri/target/
 
 # Tauri artifacts
