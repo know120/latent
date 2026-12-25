@@ -243,10 +243,11 @@ test "tui renders workspace interactions and settings modal" {
     assert app.contains("Assistant")
     assert app.contains("Context")
     assert app.contains("Reply")
-    assert app.contains("Follow-up")
+    assert app.contains("Ask")
     assert app.contains("Summarize")
     assert app.contains("Explain")
-    assert app.contains("Action items")
+    assert app.contains("Actions")
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0
 
     // Add transcript line and run a quick action via update
     state.push_transcript(.Others, "What is our launch date?")
@@ -265,11 +266,108 @@ test "tui renders workspace interactions and settings modal" {
     app.draw { mut v => draw(mut state, mut v) }
     assert app.contains("Latent Settings")
     assert app.contains("OpenAI")
+    assert app.contains("Custom instructions...")
     assert app.contains("whisper-cli")
     assert app.contains("grim")
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0
 
-    // Layout check: no clipped/overlapping defects in the workspace
+    // Close settings and verify 80x24 compact layout
     let _ = update(mut state, .CloseSettings)
     app.draw { mut v => draw(mut state, mut v) }
     assert !app.contains("Latent Settings")
+
+    let app80 = tui.TestApp.new<Msg>(80, 24)
+    app80.draw { mut v => draw(mut state, mut v) }
+    assert app80.contains("Assistant")
+    assert app80.contains("Context")
+    assert app80.contains("1:Reply")
+    assert app80.contains("5:Actions")
+    assert tui.lint_layout(app80.rt.view.decl, app80.rt.laid).len() == 0
+}
+
+test "tui routes typing backspace enter and paste to focused text inputs" {
+    let cfg = AppConfig.default_config()
+    let sessions = default_sessions()
+    let state = AppState.new(move cfg, move sessions, default_runtime_info())
+    let empty_rx: [u8; 0] = []
+
+    // Focus the prompt input and type 's', 'q', '?', then backspace '?' and submit
+    state.focused_field = .Prompt
+    let _ = handle_input_event(mut state, terminal.Event.Key { code: 's', mods: 0, kind: terminal.KEY_PRESS }, empty_rx)
+    let _ = handle_input_event(mut state, terminal.Event.Key { code: 'q', mods: 0, kind: terminal.KEY_PRESS }, empty_rx)
+    let _ = handle_input_event(mut state, terminal.Event.Key { code: '?', mods: 0, kind: terminal.KEY_PRESS }, empty_rx)
+    assert !state.settings_open
+    assert state.prompt_input.text() == "sq?"
+
+    let _ = handle_input_event(mut state, terminal.Event.Key { code: terminal.KEY_BACKSPACE, mods: 0, kind: terminal.KEY_PRESS }, empty_rx)
+    assert state.prompt_input.text() == "sq"
+
+    let _ = handle_input_event(mut state, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, empty_rx)
+    assert state.prompt_input.text() == ""
+    assert state.pending_prompt == "sq"
+
+    // Ctrl+S opens Settings even while a text box is focused
+    let _ = handle_input_event(mut state, terminal.Event.Key { code: 's', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, empty_rx)
+    assert state.settings_open
+
+    // Bracketed paste into API key input keeps raw secret masked on screen
+    state.focused_field = .ApiKey
+    let secret = std.bytes.of_str("sk-secret-key-9999")
+    let span = std.bytes.Span { off: 0, len: secret.len().to_u32() }
+    let _ = handle_input_event(mut state, terminal.Event.Paste { span }, secret)
+    assert state.api_key_input.text() == "sk-secret-key-9999"
+
+    let app = tui.TestApp.new<Msg>(120, 30)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert !app.contains("sk-secret-key-9999")
+    assert app.contains("******************")
+}
+
+test "desktop pkg/ui renders workspace handles field edits and settings modal" {
+    let cfg = AppConfig.default_config()
+    let sessions = default_sessions()
+    let runtime = RuntimeInfo {
+        os_name: "linux"
+        session_type: "wayland"
+        pactl_available: true
+        parec_available: true
+        whisper_bin: .Some("whisper-cli")
+        capture_tool: .Some("grim")
+    }
+    let state = GuiState.new(move cfg, move sessions, move runtime)
+    let scene = ui.Scene.open<GuiMsg>(512, 1120.0, 720.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, desktop_draw)
+
+    // Activate "+ New Meeting" button through ui.Scene hit/id path
+    let new_btn = ui.key("root").child("workspace").child("sidebar").child("new-meeting")
+    scene.input_with(mut state, .Activate { id: new_btn }, desktop_draw, desktop_on_pure)
+    assert state.sessions.len() == 2
+    assert state.active_idx == 1
+
+    // Edit prompt draft and send via pure reducer
+    let _ = desktop_update(mut state, .PromptChanged("Summarize decisions"))
+    assert state.prompt_draft == "Summarize decisions"
+    let pending = desktop_update(mut state, .SendPrompt)
+    assert pending == "Summarize decisions"
+    assert state.prompt_draft == ""
+
+    // Add transcript line and export Markdown
+    let _ = desktop_update(mut state, .TranscriptChanged("Let's ship on Monday."))
+    let _ = desktop_update(mut state, .AddTranscript)
+    let _ = desktop_update(mut state, .ExportMarkdown)
+    assert state.last_export_md.contains("Let's ship on Monday.")
+
+    // Open settings modal, switch provider, edit API key, save
+    let _ = desktop_update(mut state, .OpenSettings)
+    assert state.settings_open
+    let _ = desktop_update(mut state, .ToggleProvider)
+    assert state.cfg.active_provider == .OpenAi
+    let _ = desktop_update(mut state, .ApiKeyChanged("sk-gui-test"))
+    let _ = desktop_update(mut state, .SaveSettings)
+    assert !state.settings_open
+    assert state.cfg.openai.api_key == "sk-gui-test"
+
+    // Step scene cleanly with settings closed
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, desktop_draw)
 }
