@@ -371,3 +371,138 @@ test "desktop pkg/ui renders workspace handles field edits and settings modal" {
     // Step scene cleanly with settings closed
     let _ = scene.step_with(state, mut sh, ui.OutlineText {}, desktop_draw)
 }
+
+test "next_meeting_num avoids duplicates after removal" {
+    let sessions: Vec<MeetingSession> = [
+        MeetingSession.new("meeting-2", "Meeting 2")
+        MeetingSession.new("meeting-5", "Sprint Planning")
+        MeetingSession.new("custom-id", "Custom")
+    ]
+    assert next_meeting_num(sessions) == 6
+}
+
+test "desktop hides panels renames and removes meetings" {
+    let cfg = AppConfig.default_config()
+    let sessions = default_sessions()
+    let state = GuiState.new(move cfg, move sessions, default_runtime_info())
+    let scene = ui.Scene.open<GuiMsg>(512, 1120.0, 720.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, desktop_draw)
+
+    // Hide left and right panels via collapse icon buttons on the panels themselves
+    let collapse_left = ui.key("root").child("workspace").child("sidebar").child("brand").child("collapse-left").child("action")
+    scene.input_with(mut state, .Activate { id: collapse_left }, desktop_draw, desktop_on_pure)
+    assert !state.show_left_panel
+    let collapse_right = ui.key("root").child("workspace").child("context").child("ctx-header").child("collapse-right").child("action")
+    scene.input_with(mut state, .Activate { id: collapse_right }, desktop_draw, desktop_on_pure)
+    assert !state.show_right_panel
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, desktop_draw)
+
+    // Reopen both panels via expand icon buttons in the assistant header
+    let expand_left = ui.key("root").child("workspace").child("assistant").child("assistant-header").child("expand-left").child("action")
+    scene.input_with(mut state, .Activate { id: expand_left }, desktop_draw, desktop_on_pure)
+    assert state.show_left_panel
+    let expand_right = ui.key("root").child("workspace").child("assistant").child("assistant-header").child("expand-right").child("action")
+    scene.input_with(mut state, .Activate { id: expand_right }, desktop_draw, desktop_on_pure)
+    assert state.show_right_panel
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, desktop_draw)
+
+    // Create a second meeting via the button, rename it via the row pencil icon, reject blank name, save
+    let new_btn = ui.key("root").child("workspace").child("sidebar").child("new-meeting")
+    scene.input_with(mut state, .Activate { id: new_btn }, desktop_draw, desktop_on_pure)
+    assert state.sessions.len() == 2
+    assert state.active_idx == 1
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, desktop_draw)
+    let rename_icon = ui.key("root").child("workspace").child("sidebar").child("session-list").child("sess-row-1").child("sess-rename-1").child("action")
+    scene.input_with(mut state, .Activate { id: rename_icon }, desktop_draw, desktop_on_pure)
+    assert state.rename_open
+    let _ = desktop_update(mut state, .RenameDraftChanged("   "))
+    let _ = desktop_update(mut state, .ConfirmRename)
+    assert state.rename_open
+    assert state.status == "Enter a meeting name"
+    let _ = desktop_update(mut state, .RenameDraftChanged("Q1 Planning"))
+    let save_btn = ui.key("root").child("rename-backdrop").child("rename-modal").child("rename-actions").child("rename-save")
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, desktop_draw)
+    scene.input_with(mut state, .Activate { id: save_btn }, desktop_draw, desktop_on_pure)
+    assert !state.rename_open
+    assert state.active_title() == "Q1 Planning"
+
+    // Remove meeting 0 via the row trash icon while meeting 1 is active -> active_idx shifts to 0
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, desktop_draw)
+    let remove_icon = ui.key("root").child("workspace").child("sidebar").child("session-list").child("sess-row-0").child("sess-remove-0").child("action")
+    scene.input_with(mut state, .Activate { id: remove_icon }, desktop_draw, desktop_on_pure)
+    assert state.sessions.len() == 1
+    assert state.active_idx == 0
+    assert state.active_title() == "Q1 Planning"
+
+    // Cannot remove the only remaining meeting
+    let _ = desktop_update(mut state, .RemoveMeeting(0))
+    assert state.sessions.len() == 1
+    assert state.status == "Cannot remove the only meeting"
+
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, desktop_draw)
+}
+
+test "tui hides panels renames and removes meetings" {
+    let cfg = AppConfig.default_config()
+    let sessions = default_sessions()
+    let state = AppState.new(move cfg, move sessions, default_runtime_info())
+    let empty_rx: [u8; 0] = []
+    let app = tui.TestApp.new<Msg>(120, 34)
+
+    // Hide left panel and confirm Meetings panel disappears while compact bar appears
+    let _ = handle_input_event(mut state, terminal.Event.Key { code: '[', mods: 0, kind: terminal.KEY_PRESS }, empty_rx)
+    assert !state.show_left_panel
+    app.draw { mut v => draw(mut state, mut v) }
+    assert !app.contains("Meetings")
+    assert app.contains("→")
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0
+
+    // Hide right panel and confirm Context panel disappears
+    let _ = handle_input_event(mut state, terminal.Event.Key { code: ']', mods: 0, kind: terminal.KEY_PRESS }, empty_rx)
+    assert !state.show_right_panel
+    app.draw { mut v => draw(mut state, mut v) }
+    assert !app.contains("Context")
+    assert app.contains("←")
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0
+
+    // Restore both panels
+    let _ = update(mut state, .ToggleLeftPanel)
+    let _ = update(mut state, .ToggleRightPanel)
+    assert state.show_left_panel && state.show_right_panel
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("✎")
+    assert app.contains("×")
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0
+
+    // Add second meeting, rename via modal and Enter, verify layout
+    let _ = update(mut state, .NewMeeting)
+    let _ = update(mut state, .OpenRename(1))
+    assert state.rename_open
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("Rename Meeting")
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0
+
+    state.rename_input.set_text("Design Review")
+    let _ = handle_input_event(mut state, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, empty_rx)
+    assert !state.rename_open
+    assert state.active_session_title() == "Design Review"
+
+    // Remove meeting 0 while active_idx == 1 -> keeps Design Review active at 0
+    let _ = update(mut state, .RemoveMeeting(0))
+    assert state.sessions.len() == 1
+    assert state.active_idx == 0
+    assert state.active_session_title() == "Design Review"
+
+    // Refuse removing the last meeting
+    let _ = update(mut state, .RemoveMeeting(0))
+    assert state.sessions.len() == 1
+    assert state.status == "Cannot remove the only meeting"
+
+    // Verify 80x24 compact bar still lays out cleanly with icon controls
+    let app80 = tui.TestApp.new<Msg>(80, 24)
+    app80.draw { mut v => draw(mut state, mut v) }
+    assert app80.contains("✎")
+    assert app80.contains("×")
+    assert tui.lint_layout(app80.rt.view.decl, app80.rt.laid).len() == 0
+}

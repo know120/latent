@@ -4,6 +4,13 @@ namespace latent
 pub enum GuiMsg {
     NewMeeting
     SelectMeeting(u64)
+    OpenRename(u64)
+    RenameDraftChanged(str)
+    ConfirmRename
+    CancelRename
+    RemoveMeeting(u64)
+    ToggleLeftPanel
+    ToggleRightPanel
     RunQuickAction(u64)
     PromptChanged(str)
     SendPrompt
@@ -35,6 +42,11 @@ pub struct GuiState {
     pub active_idx: u64 = 0
     pub context_tab: u64 = 0
     pub speaker: Speaker = .Others
+    pub show_left_panel: bool = true
+    pub show_right_panel: bool = true
+    pub rename_open: bool = false
+    pub rename_target_idx: u64 = 0
+    pub rename_draft: str = ""
     pub settings_open: bool = false
     pub status: str = "Ready"
     pub runtime: RuntimeInfo
@@ -136,10 +148,10 @@ priv fn gui_opt(val: Option<str>) -> str {
 
 priv fn gui_qa_label(id: str, fallback: str) -> str {
     if id == "reply" { return "Reply" }
-    if id == "ask" { return "Follow-up" }
+    if id == "ask" { return "Ask" }
     if id == "summarize" { return "Summarize" }
     if id == "explain" { return "Explain" }
-    if id == "actions" { return "Action items" }
+    if id == "actions" { return "Actions" }
     fallback.clone()
 }
 
@@ -149,7 +161,7 @@ pub fn desktop_update(mut s: GuiState, move msg: GuiMsg) -> str {
     match move msg {
         .Noop => {}
         .NewMeeting => {
-            let next_num = s.sessions.len() + 1
+            let next_num = next_meeting_num(s.sessions)
             s.sessions.push(MeetingSession.new("meeting-$next_num", "Meeting $next_num"))
             s.active_idx = s.sessions.len() - 1
             s.load_notes_draft()
@@ -161,6 +173,57 @@ pub fn desktop_update(mut s: GuiState, move msg: GuiMsg) -> str {
                 s.load_notes_draft()
                 s.status = "Ready"
             }
+        }
+        .OpenRename(idx) => {
+            if !s.settings_open {
+                if s.sessions.get_view(idx) is .Some(sess) {
+                    s.rename_target_idx = idx
+                    s.rename_draft = sess.title.clone()
+                    s.rename_open = true
+                }
+            }
+        }
+        .RenameDraftChanged(text) => {
+            s.rename_draft = move text
+        }
+        .ConfirmRename => {
+            let name = s.rename_draft.trim()
+            if name.is_empty() {
+                s.status = "Enter a meeting name"
+            } else if s.rename_target_idx < s.sessions.len() {
+                s.sessions[s.rename_target_idx].title = name.clone()
+                s.rename_open = false
+                s.status = "Renamed to $name"
+            } else {
+                s.rename_open = false
+            }
+        }
+        .CancelRename => {
+            s.rename_open = false
+        }
+        .RemoveMeeting(idx) => {
+            if s.sessions.len() <= 1 {
+                s.status = "Cannot remove the only meeting"
+            } else if idx < s.sessions.len() {
+                let removed_title = if s.sessions.get_view(idx) is .Some(sess) { sess.title.clone() } else { "Meeting" }
+                let _ = try { s.sessions.remove(idx)? } catch {
+                    std.NotFound {} => { return "" }
+                }
+                if idx < s.active_idx {
+                    s.active_idx -= 1
+                } else if s.active_idx >= s.sessions.len() {
+                    s.active_idx = s.sessions.len() - 1
+                }
+                s.rename_open = false
+                s.load_notes_draft()
+                s.status = "Removed $removed_title"
+            }
+        }
+        .ToggleLeftPanel => {
+            s.show_left_panel = !s.show_left_panel
+        }
+        .ToggleRightPanel => {
+            s.show_right_panel = !s.show_right_panel
         }
         .RunQuickAction(idx) => {
             let actions = quick_actions()
@@ -290,7 +353,7 @@ pub fn desktop_on_live(
     let save_cfg = match msg { .SaveSettings => true, _ => false }
     let do_export = match msg { .ExportMarkdown => true, _ => false }
     let save_sess = match msg {
-        .NewMeeting | .AddTranscript | .ClearTranscript | .RunQuickAction(_) | .SendPrompt | .NotesChanged(_) => true
+        .NewMeeting | .ConfirmRename | .RemoveMeeting(_) | .AddTranscript | .ClearTranscript | .RunQuickAction(_) | .SendPrompt | .NotesChanged(_) => true
         _ => false
     }
     let pending_prompt = desktop_update(mut s, move msg)
@@ -410,9 +473,12 @@ pub fn desktop_draw(s: GuiState, mut v: ui.View<GuiMsg>) {
     // Global desktop shortcuts (Cmd on macOS, Ctrl on Linux/Windows).
     v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { cmd: true }, .OpenSettings)
     v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods { cmd: true }, .NewMeeting)
+    v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods { cmd: true }, .OpenRename(s.active_idx))
+    v.key(ui.KeyIn.Char { ch: '[' }, ui.Mods { cmd: true }, .ToggleLeftPanel)
+    v.key(ui.KeyIn.Char { ch: ']' }, ui.Mods { cmd: true }, .ToggleRightPanel)
     v.key(ui.KeyIn.Char { ch: 'e' }, ui.Mods { cmd: true }, .ExportMarkdown)
     v.key(ui.KeyIn.Char { ch: 't' }, ui.Mods { cmd: true }, .ToggleContextTab)
-    v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseSettings)
+    v.key(ui.KeyIn.Escape, ui.Mods {}, if s.rename_open { .CancelRename } else { .CloseSettings })
 
     let has_key = !s.cfg.active_api_key().trim().is_empty()
     let status_tone: ui.kit.BadgeTone = if has_key { .Ok } else { .Warn }
@@ -420,67 +486,88 @@ pub fn desktop_draw(s: GuiState, mut v: ui.View<GuiMsg>) {
     v.stack("root", ui.Box { h: .Fill, style: root_st }) { mut v =>
         v.row("workspace", ui.Box { h: .Fill }) { mut v =>
             // Left sidebar: meetings list & settings trigger
-            v.col("sidebar", ui.Box { w: .Fixed(220.0), h: .Fill, gap: 10.0, style: side_st }) { mut v =>
-                v.row("brand", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                    v.text("app-name", "Latent", h1_st)
-                    ui.kit.badge(mut v, "edition", "Blood", .Link, .Dark)
-                }
-                ui.kit.button(
-                    mut v,
-                    "new-meeting",
-                    "+ New Meeting",
-                    ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true },
-                    .Dark,
-                    .NewMeeting,
-                )
-                ui.kit.divider_h(mut v, "side-div-1", .Dark)
-                v.scroll("session-list", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
-                    for i in 0..s.sessions.len() {
-                        if s.sessions.get_view(i) is .Some(sess) {
-                            let active = i == s.active_idx
-                            let kind: ui.kit.ButtonKind = if active { .Secondary } else { .Ghost }
-                            let label = if active { "● ${sess.title}" } else { sess.title.clone() }
-                            ui.kit.button(
-                                mut v,
-                                "sess-$i",
-                                label,
-                                ui.kit.ButtonStyle { kind, size: .Sm, fill: true },
-                                .Dark,
-                                .SelectMeeting(i),
-                            )
+            if s.show_left_panel {
+                v.col("sidebar", ui.Box { w: .Fixed(244.0), h: .Fill, gap: 10.0, style: side_st }) { mut v =>
+                    v.row("brand", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("app-name", "Latent", h1_st)
+                        v.space()
+                        ui.kit.icon_button(mut v, "collapse-left", "Hide Meetings", "arrow.left", .Sm, .Ghost, .Dark, .ToggleLeftPanel)
+                    }
+                    ui.kit.button(
+                        mut v,
+                        "new-meeting",
+                        "+ New Meeting",
+                        ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true },
+                        .Dark,
+                        .NewMeeting,
+                    )
+                    ui.kit.divider_h(mut v, "side-div-1", .Dark)
+                    v.scroll("session-list", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+                        for i in 0..s.sessions.len() {
+                            if s.sessions.get_view(i) is .Some(sess) {
+                                let active = i == s.active_idx
+                                let kind: ui.kit.ButtonKind = if active { .Secondary } else { .Ghost }
+                                let label = if active { "● ${sess.title}" } else { sess.title.clone() }
+                                v.row("sess-row-$i", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+                                    ui.kit.button(
+                                        mut v,
+                                        "sess-$i",
+                                        label,
+                                        ui.kit.ButtonStyle { kind, size: .Sm, fill: true },
+                                        .Dark,
+                                        .SelectMeeting(i),
+                                    )
+                                    ui.kit.icon_button(
+                                        mut v,
+                                        "sess-rename-$i",
+                                        "Rename ${sess.title}",
+                                        "pencil",
+                                        .Sm,
+                                        .Ghost,
+                                        .Dark,
+                                        .OpenRename(i),
+                                    )
+                                    ui.kit.icon_button(
+                                        mut v,
+                                        "sess-remove-$i",
+                                        "Remove ${sess.title}",
+                                        "trash",
+                                        .Sm,
+                                        .Ghost,
+                                        .Dark,
+                                        .RemoveMeeting(i),
+                                    )
+                                }
+                            }
                         }
                     }
+                    ui.kit.divider_h(mut v, "side-div-2", .Dark)
+                    v.row("key-row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                        v.text("key-lbl", "API Key:", muted_st)
+                        ui.kit.badge(mut v, "key-badge", mask_key_label(s.cfg.active_api_key()), status_tone, .Dark)
+                    }
+                    v.text("display-info", "Session: ${s.runtime.session_type}", muted_st)
+                    ui.kit.button(
+                        mut v,
+                        "open-settings",
+                        "Settings",
+                        ui.kit.ButtonStyle { kind: .Secondary, size: .Md, fill: true },
+                        .Dark,
+                        .OpenSettings,
+                    )
                 }
-                ui.kit.divider_h(mut v, "side-div-2", .Dark)
-                v.row("key-row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-                    v.text("key-lbl", "API Key:", muted_st)
-                    ui.kit.badge(mut v, "key-badge", mask_key_label(s.cfg.active_api_key()), status_tone, .Dark)
-                }
-                v.text("display-info", "Session: ${s.runtime.session_type}", muted_st)
-                ui.kit.button(
-                    mut v,
-                    "open-settings",
-                    "Settings",
-                    ui.kit.ButtonStyle { kind: .Secondary, size: .Md, fill: true },
-                    .Dark,
-                    .OpenSettings,
-                )
+
+                ui.kit.divider_v(mut v, "split-left", .Dark)
             }
 
-            ui.kit.divider_v(mut v, "split-left", .Dark)
-
-            // Center pane: assistant conversation, quick actions, and prompt composer
+            // Center pane: assistant conversation and prompt composer
             v.col("assistant", ui.Box { h: .Fill, gap: 12.0, style: center_st }) { mut v =>
-                v.row("assistant-header", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.row("assistant-header", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                    if !s.show_left_panel {
+                        ui.kit.icon_button(mut v, "expand-left", "Show Meetings", "arrow.right", .Sm, .Ghost, .Dark, .ToggleLeftPanel)
+                    }
                     v.text("meeting-title", s.active_title(), h1_st)
                     v.space()
-                    ui.kit.badge(mut v, "prov-badge", s.cfg.active_provider.label(), .Neutral, .Dark)
-                    ui.kit.badge(mut v, "model-badge", s.cfg.active_model(), .Link, .Dark)
-                    ui.kit.badge(mut v, "status-badge", s.status, status_tone, .Dark)
-                }
-
-                // Quick action strip
-                v.row("quick-actions", ui.Box { gap: 6.0, align: .Center }) { mut v =>
                     let actions = quick_actions()
                     for i in 0..actions.len() {
                         if actions.get_view(i) is .Some(a) {
@@ -494,6 +581,10 @@ pub fn desktop_draw(s: GuiState, mut v: ui.View<GuiMsg>) {
                             )
                         }
                     }
+                    ui.kit.badge(mut v, "status-badge", s.status, status_tone, .Dark)
+                    if !s.show_right_panel {
+                        ui.kit.icon_button(mut v, "expand-right", "Show Context", "arrow.left", .Sm, .Ghost, .Dark, .ToggleRightPanel)
+                    }
                 }
 
                 ui.kit.divider_h(mut v, "center-div-1", .Dark)
@@ -501,27 +592,16 @@ pub fn desktop_draw(s: GuiState, mut v: ui.View<GuiMsg>) {
                 // Conversation feed
                 v.scroll("messages", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
                     if s.sessions.get_view(s.active_idx) is .Some(sess) {
-                        if sess.messages.len() == 0 {
-                            v.col("empty-card", ui.Box { gap: 6.0, style: ai_card_st }) { mut v =>
-                                v.text("empty-title", "Ready for your meeting", h2_st)
-                                v.text(
-                                    "empty-body",
-                                    "Choose a quick action above or ask a question below. Add transcript lines or agenda notes on the right to ground every answer.",
-                                    muted_st,
-                                )
-                            }
-                        } else {
-                            for i in 0..sess.messages.len() {
-                                if sess.messages.get_view(i) is .Some(m) {
-                                    let (role_lbl, card_st) = match m.role {
-                                        .User => ("You", user_card_st)
-                                        .Model => ("Latent", ai_card_st)
-                                        .Error => ("Error", err_card_st)
-                                    }
-                                    v.col_ix(i, ui.Box { gap: 4.0, style: card_st }) { mut v =>
-                                        v.text("role", role_lbl, h2_st)
-                                        v.text("text", m.text, body_st)
-                                    }
+                        for i in 0..sess.messages.len() {
+                            if sess.messages.get_view(i) is .Some(m) {
+                                let (role_lbl, card_st) = match m.role {
+                                    .User => ("You", user_card_st)
+                                    .Model => ("Latent", ai_card_st)
+                                    .Error => ("Error", err_card_st)
+                                }
+                                v.col_ix(i, ui.Box { gap: 4.0, style: card_st }) { mut v =>
+                                    v.text("role", role_lbl, h2_st)
+                                    v.text("text", m.text, body_st)
                                 }
                             }
                         }
@@ -550,97 +630,124 @@ pub fn desktop_draw(s: GuiState, mut v: ui.View<GuiMsg>) {
                 }
             }
 
-            ui.kit.divider_v(mut v, "split-right", .Dark)
-
             // Right pane: tabbed transcript and meeting notes
-            v.col("context", ui.Box { w: .Fixed(300.0), h: .Fill, gap: 10.0, style: right_st }) { mut v =>
-                ui.kit.tabs(
-                    mut v,
-                    "ctx-tabs",
-                    ["Transcript", "Notes"],
-                    s.context_tab,
-                    .Pill,
-                    .Dark,
-                    { idx => .SelectContextTab(idx) },
-                )
-                v.row("ctx-actions", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                    ui.kit.button(
-                        mut v,
-                        "spk-toggle",
-                        "Speaker: ${s.speaker.label()}",
-                        ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
-                        .Dark,
-                        .ToggleSpeaker,
-                    )
-                    v.space()
-                    ui.kit.button(
-                        mut v,
-                        "clear-btn",
-                        "Clear",
-                        ui.kit.ButtonStyle { kind: .Ghost, size: .Sm },
-                        .Dark,
-                        .ClearTranscript,
-                    )
-                }
-                ui.kit.divider_h(mut v, "ctx-div", .Dark)
+            if s.show_right_panel {
+                ui.kit.divider_v(mut v, "split-right", .Dark)
 
-                if s.context_tab == 0 {
-                    v.scroll("transcript-list", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
-                        if s.sessions.get_view(s.active_idx) is .Some(sess) {
-                            if sess.transcript.len() == 0 {
-                                v.text("tr-empty", "No transcript lines yet. Add speaker text below.", muted_st)
-                            } else {
-                                for i in 0..sess.transcript.len() {
-                                    if sess.transcript.get_view(i) is .Some(entry) {
-                                        let tone: ui.kit.BadgeTone = match entry.speaker {
-                                            .You => .Link
-                                            .Others => .Neutral
-                                        }
-                                        v.col_ix(i, ui.Box { gap: 4.0, style: tr_card_st }) { mut v =>
-                                            ui.kit.badge(mut v, "spk", entry.speaker.label(), tone, .Dark)
-                                            v.text("line", entry.text, body_st)
+                v.col("context", ui.Box { w: .Fixed(300.0), h: .Fill, gap: 10.0, style: right_st }) { mut v =>
+                    v.row("ctx-header", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        ui.kit.tabs(
+                            mut v,
+                            "ctx-tabs",
+                            ["Transcript", "Notes"],
+                            s.context_tab,
+                            .Pill,
+                            .Dark,
+                            { idx => .SelectContextTab(idx) },
+                        )
+                        v.space()
+                        ui.kit.icon_button(mut v, "collapse-right", "Hide Context", "arrow.right", .Sm, .Ghost, .Dark, .ToggleRightPanel)
+                    }
+                    v.row("ctx-actions", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                        ui.kit.button(
+                            mut v,
+                            "spk-toggle",
+                            "Speaker: ${s.speaker.label()}",
+                            ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
+                            .Dark,
+                            .ToggleSpeaker,
+                        )
+                        v.space()
+                        ui.kit.button(
+                            mut v,
+                            "clear-btn",
+                            "Clear",
+                            ui.kit.ButtonStyle { kind: .Ghost, size: .Sm },
+                            .Dark,
+                            .ClearTranscript,
+                        )
+                    }
+                    ui.kit.divider_h(mut v, "ctx-div", .Dark)
+
+                    if s.context_tab == 0 {
+                        v.scroll("transcript-list", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+                            if s.sessions.get_view(s.active_idx) is .Some(sess) {
+                                if sess.transcript.len() == 0 {
+                                    v.text("tr-empty", "No transcript lines yet. Add speaker text below.", muted_st)
+                                } else {
+                                    for i in 0..sess.transcript.len() {
+                                        if sess.transcript.get_view(i) is .Some(entry) {
+                                            let tone: ui.kit.BadgeTone = match entry.speaker {
+                                                .You => .Link
+                                                .Others => .Neutral
+                                            }
+                                            v.col_ix(i, ui.Box { gap: 4.0, style: tr_card_st }) { mut v =>
+                                                ui.kit.badge(mut v, "spk", entry.speaker.label(), tone, .Dark)
+                                                v.text("line", entry.text, body_st)
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
+                        v.row("tr-composer", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                            v.field(
+                                "transcript-field",
+                                "Add ${s.speaker.label()} line...",
+                                s.transcript_draft,
+                                ui.FieldSpec { style: input_st },
+                                { move txt => .TranscriptChanged(move txt) },
+                            )
+                            ui.kit.button(
+                                mut v,
+                                "tr-add-btn",
+                                "Add",
+                                ui.kit.ButtonStyle { kind: .Primary, size: .Md },
+                                .Dark,
+                                .AddTranscript,
+                            )
+                        }
+                    } else {
+                        v.col("notes-pane", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+                            v.text("notes-lbl", "Meeting agenda, goals & notes", muted_st)
+                            v.field(
+                                "notes-field",
+                                "Agenda, participants, goals...",
+                                s.notes_draft,
+                                ui.FieldSpec { h: .Fixed(80.0), style: input_st },
+                                { move txt => .NotesChanged(move txt) },
+                            )
+                            v.space()
+                            ui.kit.button(
+                                mut v,
+                                "export-btn",
+                                "Export Markdown",
+                                ui.kit.ButtonStyle { kind: .Secondary, size: .Md, fill: true },
+                                .Dark,
+                                .ExportMarkdown,
+                            )
+                        }
                     }
-                    v.row("tr-composer", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                        v.field(
-                            "transcript-field",
-                            "Add ${s.speaker.label()} line...",
-                            s.transcript_draft,
-                            ui.FieldSpec { style: input_st },
-                            { move txt => .TranscriptChanged(move txt) },
-                        )
-                        ui.kit.button(
-                            mut v,
-                            "tr-add-btn",
-                            "Add",
-                            ui.kit.ButtonStyle { kind: .Primary, size: .Md },
-                            .Dark,
-                            .AddTranscript,
-                        )
-                    }
-                } else {
-                    v.col("notes-pane", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
-                        v.text("notes-lbl", "Meeting agenda, goals & notes", muted_st)
-                        v.field(
-                            "notes-field",
-                            "Agenda, participants, goals...",
-                            s.notes_draft,
-                            ui.FieldSpec { h: .Fixed(80.0), style: input_st },
-                            { move txt => .NotesChanged(move txt) },
-                        )
+                }
+            }
+        }
+
+        // Rename meeting overlay dialog
+        if s.rename_open {
+            v.col("rename-backdrop", ui.Box { h: .Fill, align: .Center, justify: .Center, style: backdrop_st }) { mut v =>
+                v.col("rename-modal", ui.Box { w: .Fixed(420.0), gap: 12.0, style: modal_st }) { mut v =>
+                    v.text("rename-title", "Rename Meeting", h1_st)
+                    v.field(
+                        "rename-field",
+                        "Meeting name...",
+                        s.rename_draft,
+                        ui.FieldSpec { style: input_st },
+                        { move txt => .RenameDraftChanged(move txt) },
+                    )
+                    v.row("rename-actions", ui.Box { gap: 8.0, justify: .End }) { mut v =>
                         v.space()
-                        ui.kit.button(
-                            mut v,
-                            "export-btn",
-                            "Export Markdown",
-                            ui.kit.ButtonStyle { kind: .Secondary, size: .Md, fill: true },
-                            .Dark,
-                            .ExportMarkdown,
-                        )
+                        ui.kit.button(mut v, "rename-cancel", "Cancel", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, .Dark, .CancelRename)
+                        ui.kit.button(mut v, "rename-save", "Save", ui.kit.ButtonStyle { kind: .Primary, size: .Md }, .Dark, .ConfirmRename)
                     }
                 }
             }

@@ -186,6 +186,32 @@ pub fn MeetingSession.new(id: str, title: str) -> MeetingSession {
     MeetingSession { id: id.clone(), title: title.clone() }
 }
 
+/// Compute the next unique meeting number from existing `meeting-<N>` IDs.
+pub fn next_meeting_num(sessions: Vec<MeetingSession>) -> u64 {
+    let max_num = sessions.len()
+    for i in 0..sessions.len() {
+        if sessions.get_view(i) is .Some(sess) {
+            if sess.id.starts_with("meeting-") && sess.id.len() > 8 && sess.id.len() <= 17 {
+                let tail = sess.id[8..sess.id.len()]
+                let val: u64 = 0
+                let ok = true
+                for b in std.bytes.of_str(tail) {
+                    if b >= '0' && b <= '9' {
+                        val = val * 10 + (b - '0').to_u64()
+                    } else {
+                        ok = false
+                        break
+                    }
+                }
+                if ok && val > max_num {
+                    max_num = val
+                }
+            }
+        }
+    }
+    max_num + 1
+}
+
 pub fn MeetingSession.transcript_text(s: MeetingSession) -> str {
     let out = ""
     for i in 0..s.transcript.len() {

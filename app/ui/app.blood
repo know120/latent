@@ -7,6 +7,7 @@ pub enum FocusedField {
     Prompt
     Transcript
     Notes
+    Rename
     ApiKey
     Model
     SystemPrompt
@@ -18,6 +19,12 @@ pub enum Msg {
     NewMeeting
     SelectMeeting(u64)
     CycleMeeting
+    OpenRename(u64)
+    ConfirmRename
+    CancelRename
+    RemoveMeeting(u64)
+    ToggleLeftPanel
+    ToggleRightPanel
     RunQuickAction(u64)
     SendPrompt
     AddTranscript
@@ -42,6 +49,10 @@ pub struct AppState {
     pub active_idx: u64 = 0
     pub context_tab: u64 = 0
     pub speaker: Speaker = .Others
+    pub show_left_panel: bool = true
+    pub show_right_panel: bool = true
+    pub rename_open: bool = false
+    pub rename_target_idx: u64 = 0
     pub settings_open: bool = false
     pub focused_field: FocusedField = .None
     pub status: str = "Ready"
@@ -54,6 +65,7 @@ pub struct AppState {
     pub prompt_input: tui.TextInputState
     pub transcript_input: tui.TextInputState
     pub notes_input: tui.TextInputState
+    pub rename_input: tui.TextInputState
     pub api_key_input: tui.TextInputState
     pub model_input: tui.TextInputState
     pub system_prompt_input: tui.TextInputState
@@ -92,6 +104,7 @@ pub fn AppState.new(move cfg: AppConfig, move sessions: Vec<MeetingSession>, mov
         prompt_input: tui.TextInputState.single_line()
         transcript_input: tui.TextInputState.single_line()
         notes_input
+        rename_input: tui.TextInputState.single_line()
         api_key_input
         model_input
         system_prompt_input
@@ -210,12 +223,22 @@ priv fn primary_btn(th: tui.Theme, width: tui.Sizing = .Hug) -> tui.ButtonOption
     }
 }
 
+priv fn icon_btn(th: tui.Theme) -> tui.ButtonOptions {
+    tui.ButtonOptions {
+        foreground: th.text.foreground
+        background: th.raised
+        width: .fixed(1)
+        padding: tui.Insets.zero()
+        emphasis: .Secondary
+    }
+}
+
 /// Pure state transition handler for UI messages (safe for headless `TestApp` tests).
 pub fn update(mut s: AppState, move msg: Msg) -> tui.Action {
     match msg {
         .QuitApp => .Quit
         .NewMeeting => {
-            let next_num = s.sessions.len() + 1
+            let next_num = next_meeting_num(s.sessions)
             s.sessions.push(MeetingSession.new("meeting-$next_num", "Meeting $next_num"))
             s.active_idx = s.sessions.len() - 1
             s.load_notes_input()
@@ -237,6 +260,68 @@ pub fn update(mut s: AppState, move msg: Msg) -> tui.Action {
                 s.load_notes_input()
                 s.status = "Switched to ${s.active_session_title()}"
             }
+            .Redraw
+        }
+        .OpenRename(idx) => {
+            if !s.settings_open {
+                if s.sessions.get_view(idx) is .Some(sess) {
+                    s.rename_target_idx = idx
+                    s.rename_input.set_text(sess.title.clone())
+                    s.rename_open = true
+                    s.focused_field = .Rename
+                }
+            }
+            .Redraw
+        }
+        .ConfirmRename => {
+            let name = s.rename_input.text().trim()
+            if name.is_empty() {
+                s.status = "Enter a meeting name"
+                return .Redraw
+            }
+            if s.rename_target_idx < s.sessions.len() {
+                s.sessions[s.rename_target_idx].title = name.clone()
+                s.pending_save_sessions = true
+                s.status = "Renamed to $name"
+            }
+            s.rename_open = false
+            s.focused_field = .None
+            .Redraw
+        }
+        .CancelRename => {
+            s.rename_open = false
+            s.focused_field = .None
+            .Redraw
+        }
+        .RemoveMeeting(idx) => {
+            if s.sessions.len() <= 1 {
+                s.status = "Cannot remove the only meeting"
+                return .Redraw
+            }
+            if idx < s.sessions.len() {
+                let removed_title = if s.sessions.get_view(idx) is .Some(sess) { sess.title.clone() } else { "Meeting" }
+                let _ = try { s.sessions.remove(idx)? } catch {
+                    std.NotFound {} => { return .Redraw }
+                }
+                if idx < s.active_idx {
+                    s.active_idx -= 1
+                } else if s.active_idx >= s.sessions.len() {
+                    s.active_idx = s.sessions.len() - 1
+                }
+                s.rename_open = false
+                s.focused_field = .None
+                s.load_notes_input()
+                s.pending_save_sessions = true
+                s.status = "Removed $removed_title"
+            }
+            .Redraw
+        }
+        .ToggleLeftPanel => {
+            s.show_left_panel = !s.show_left_panel
+            .Redraw
+        }
+        .ToggleRightPanel => {
+            s.show_right_panel = !s.show_right_panel
             .Redraw
         }
         .RunQuickAction(idx) => {
@@ -412,6 +497,7 @@ priv fn dispatch_focused_key(mut s: AppState, key: tui.KeyEvent) -> tui.Action {
         .Prompt => s.prompt_input.handle_key(key)
         .Transcript => s.transcript_input.handle_key(key)
         .Notes => s.notes_input.handle_key(key)
+        .Rename => s.rename_input.handle_key(key)
         .ApiKey => s.api_key_input.handle_key(key)
         .Model => s.model_input.handle_key(key)
         .SystemPrompt => s.system_prompt_input.handle_key(key)
@@ -429,6 +515,7 @@ priv fn dispatch_focused_key(mut s: AppState, key: tui.KeyEvent) -> tui.Action {
                 s.status = "Notes updated"
                 .Redraw
             }
+            .Rename => update(mut s, .ConfirmRename)
             .ApiKey | .Model | .SystemPrompt => update(mut s, .SaveSettings)
             .None => .Redraw
         }
@@ -440,7 +527,9 @@ priv fn dispatch_focused_key(mut s: AppState, key: tui.KeyEvent) -> tui.Action {
             .Redraw
         }
         .Cancel => {
-            if s.settings_open {
+            if s.rename_open {
+                update(mut s, .CancelRename)
+            } else if s.settings_open {
                 update(mut s, .CloseSettings)
             } else {
                 .None
@@ -455,6 +544,7 @@ priv fn dispatch_focused_paste(mut s: AppState, text: str) -> tui.Action {
         .Prompt => s.prompt_input.paste(text)
         .Transcript => s.transcript_input.paste(text)
         .Notes => s.notes_input.paste(text)
+        .Rename => s.rename_input.paste(text)
         .ApiKey => s.api_key_input.paste(text)
         .Model => s.model_input.paste(text)
         .SystemPrompt => s.system_prompt_input.paste(text)
@@ -501,8 +591,11 @@ pub fn handle_input_event(mut s: AppState, ev: terminal.Event, rx: [u8]) -> tui.
                 if s.settings_open { return update(mut s, .CloseSettings) }
                 return update(mut s, .OpenSettings)
             }
-            if !s.settings_open {
+            if !s.settings_open && !s.rename_open {
                 if code == 'n' || code == 'N' { return update(mut s, .NewMeeting) }
+                if code == 'r' || code == 'R' { return update(mut s, .OpenRename(s.active_idx)) }
+                if code == '[' { return update(mut s, .ToggleLeftPanel) }
+                if code == ']' { return update(mut s, .ToggleRightPanel) }
                 if code == 't' || code == 'T' { return update(mut s, .ToggleContextTab) }
                 if code == 'e' || code == 'E' { return update(mut s, .ExportMarkdown) }
             }
@@ -514,19 +607,25 @@ pub fn handle_input_event(mut s: AppState, ev: terminal.Event, rx: [u8]) -> tui.
         }
 
         if code == terminal.KEY_ESCAPE {
+            if s.rename_open {
+                return update(mut s, .CancelRename)
+            }
             if s.settings_open {
                 return update(mut s, .CloseSettings)
             }
             return .None
         }
         if mods == 0 {
-            if code == 'q' && !s.settings_open { return .Quit }
-            if code == 's' {
+            if code == 'q' && !s.settings_open && !s.rename_open { return .Quit }
+            if code == 's' && !s.rename_open {
                 if s.settings_open { return update(mut s, .CloseSettings) }
                 return update(mut s, .OpenSettings)
             }
-            if !s.settings_open {
+            if !s.settings_open && !s.rename_open {
                 if code == 'n' { return update(mut s, .NewMeeting) }
+                if code == 'r' { return update(mut s, .OpenRename(s.active_idx)) }
+                if code == '[' { return update(mut s, .ToggleLeftPanel) }
+                if code == ']' { return update(mut s, .ToggleRightPanel) }
                 if code == 't' { return update(mut s, .ToggleContextTab) }
                 if code == 'e' { return update(mut s, .ExportMarkdown) }
                 if code == 'c' { return update(mut s, .ClearTranscript) }
@@ -627,9 +726,6 @@ priv fn draw_assistant_panel(mut s: AppState, mut v: tui.View<Msg>, th: tui.Them
         v.col_keyed("messages", width: .Fill, height: .Fill, gap: 0) { mut v =>
             if s.sessions.get_view(s.active_idx) is .Some(sess) {
                 if sess.messages.len() == 0 {
-                    v.spacer(.Fill, .fixed(1))
-                    v.text("Ready for your meeting.", foreground: th.title.foreground, bold: true)
-                    v.text("Tab into the box below to ask a question, or click a quick action above.", foreground: th.quiet.foreground, wrap: true)
                     v.spacer(.Fill, .Fill)
                 } else {
                     let total = sess.messages.len()
@@ -671,7 +767,11 @@ priv fn draw_context_panel(mut s: AppState, mut v: tui.View<Msg>, th: tui.Theme,
             tui.kit.TabItem { label: "Transcript" }
             tui.kit.TabItem { label: "Notes" }
         ]
-        tui.kit.tabs(mut v, "ctx-tabs", tab_items, s.context_tab)
+        v.row_keyed("ctx-header", width: .Fill, height: .fixed(1), gap: 1, align: .Center) { mut v =>
+            tui.kit.tabs(mut v, "ctx-tabs", tab_items, s.context_tab)
+            v.spacer(.Fill, .fixed(1))
+            v.button("collapse-right", "→", .ToggleRightPanel, icon_btn(th))
+        }
         v.row_keyed("ctx-btns", width: .Fill, height: .fixed(1), gap: 1) { mut v =>
             v.button("tab-toggle", "Switch", .ToggleContextTab, secondary_btn(th))
             v.button("spk-toggle", s.speaker.label(), .ToggleSpeaker, secondary_btn(th))
@@ -740,28 +840,44 @@ pub fn draw(mut s: AppState, mut v: tui.View<Msg>) {
     let vw = v.width()
     let vh = v.height()
     let wide = vw >= 104
-    let show_right = vw >= 76
+    let show_left = wide && s.show_left_panel
+    let show_right = vw >= 76 && s.show_right_panel
 
     let title = "Latent · ${s.active_session_title()}"
-    let right = "${s.cfg.active_provider.label()} · ${s.cfg.active_model()} · ${s.status}"
+    let right = s.status
 
     v.col_keyed("root", width: .Fill, height: .Fill, gap: 0) { mut v =>
         tui.kit.status_bar(mut v, "header", title, right)
 
-        if !wide {
+        if !show_left || !show_right {
             v.row_keyed("compact-bar", width: .Fill, height: .fixed(1), gap: 1, background: th.sunken, padding: .x(1)) { mut v =>
-                v.button("new-meeting-sm", "+ New", .NewMeeting, primary_btn(th))
-                v.button("cycle-meeting", "${s.active_session_title()} (${s.sessions.len()})", .CycleMeeting, secondary_btn(th))
+                if !show_left {
+                    if wide {
+                        v.button("expand-left", "→", .ToggleLeftPanel, icon_btn(th))
+                    }
+                    v.button("new-meeting-sm", "+ New", .NewMeeting, primary_btn(th))
+                    v.button("cycle-meeting", "${s.active_session_title()} (${s.sessions.len()})", .CycleMeeting, secondary_btn(th))
+                    v.button("rename-sm", "✎", .OpenRename(s.active_idx), icon_btn(th))
+                    v.button("remove-sm", "×", .RemoveMeeting(s.active_idx), icon_btn(th))
+                }
                 v.spacer(.Fill, .fixed(1))
-                v.button("open-settings-sm", "Settings", .OpenSettings, secondary_btn(th))
+                if vw >= 76 && !show_right {
+                    v.button("expand-right", "←", .ToggleRightPanel, icon_btn(th))
+                }
+                if !show_left {
+                    v.button("open-settings-sm", "Settings", .OpenSettings, secondary_btn(th))
+                }
             }
         }
 
         v.row_keyed("main", width: .Fill, height: .Fill, gap: 1) { mut v =>
-            if wide {
+            if show_left {
                 // Left sidebar: meetings
-                tui.kit.panel(mut v, "meetings", "Meetings", tui.Box { width: .fixed(24), height: .Fill, border: .Rounded, gap: 0 }) { mut v =>
-                    v.button("new-meeting", "+ New Meeting", .NewMeeting, primary_btn(th, .Fill))
+                tui.kit.panel(mut v, "meetings", "Meetings", tui.Box { width: .fixed(26), height: .Fill, border: .Rounded, gap: 0 }) { mut v =>
+                    v.row_keyed("meetings-head", width: .Fill, height: .fixed(1), gap: 1, align: .Center) { mut v =>
+                        v.button("new-meeting", "+ New Meeting", .NewMeeting, primary_btn(th, .Fill))
+                        v.button("collapse-left", "←", .ToggleLeftPanel, icon_btn(th))
+                    }
                     v.divider(foreground: th.border)
                     let count = s.sessions.len()
                     for i in 0..count {
@@ -769,7 +885,11 @@ pub fn draw(mut s: AppState, mut v: tui.View<Msg>) {
                             let marker = if i == s.active_idx { "▸ " } else { "  " }
                             let label = "$marker${sess.title}"
                             let opts = if i == s.active_idx { primary_btn(th, .Fill) } else { secondary_btn(th, .Fill) }
-                            v.button("sess-$i", label, .SelectMeeting(i), opts)
+                            v.row_keyed("sess-row-$i", width: .Fill, height: .fixed(1), gap: 0, align: .Center) { mut v =>
+                                v.button("sess-$i", label, .SelectMeeting(i), opts)
+                                v.button("sess-rename-$i", "✎", .OpenRename(i), icon_btn(th))
+                                v.button("sess-remove-$i", "×", .RemoveMeeting(i), icon_btn(th))
+                            }
                         }
                     }
                     v.spacer(.Fill, .Fill)
@@ -809,6 +929,42 @@ pub fn draw(mut s: AppState, mut v: tui.View<Msg>) {
             ]
         }
         tui.kit.key_hints(mut v, "hints", hints)
+    }
+
+    if s.rename_open {
+        let modal_w: u16 = if vw > 52 { 48 } else if vw > 4 { vw - 4 } else { vw }
+        tui.kit.modal(
+            mut v,
+            "rename-modal",
+            "Rename Meeting",
+            tui.Overlay {
+                width: .fixed(modal_w)
+                height: .fixed(9)
+                gap: 0
+                padding: tui.Insets.x(1)
+                backdrop: true
+                backdrop_alpha: 120
+            },
+        ) { mut v =>
+            v.text("New name:", foreground: th.quiet.foreground)
+            let rid = v.child_id("rename-input")
+            tui.text_input_themed(
+                mut v,
+                "rename-input",
+                mut s.rename_input,
+                "Meeting name...",
+                tui.TextInputOptions { width: .Fill, height: .fixed(3), border: .Rounded },
+            )
+            if v.is_focused(rid) {
+                s.focused_field = .Rename
+            }
+            v.spacer(.Fill, .Fill)
+            v.row_keyed("rename-actions", width: .Fill, height: .fixed(1), gap: 2, align: .Center) { mut v =>
+                v.spacer(.Fill, .fixed(1))
+                v.button("rename-cancel", "Cancel (Esc)", .CancelRename, secondary_btn(th))
+                v.button("rename-save", "Save", .ConfirmRename, primary_btn(th))
+            }
+        }
     }
 
     if s.settings_open {
