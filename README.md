@@ -27,21 +27,22 @@ On Linux without those desktop dev packages installed, `blood test` still runs h
 
 | File | Purpose |
 | --- | --- |
-| `package.blood` | Package manifest (`ui` + `tui` dependencies, capability grants) |
-| `desktop.blood` | Native Blood `pkg/ui` desktop window (`GuiState`, `GuiMsg`, `desktop_draw`, `desktop_on_live`) |
-| `app.blood` | Terminal UI fallback (`pkg/tui`) with focused-field key/paste routing and responsive layout |
-| `types.blood` | Core types (`Provider`, `SttMode`, `AppConfig`, `MeetingSession`, `QuickAction`, `RuntimeInfo`) |
-| `prompt.blood` | Transcript truncation, system prompt composition, history sanitization, Markdown export, Gemini/OpenAI JSON builders & parsers |
-| `audio_linux.blood` | `pactl` source parser, Whisper silence-marker cleanup, RIFF/WAVE encoder, speech-energy detector, tool probing |
-| `screen_linux.blood` | Wayland/X11 screenshot tool selection, PNG magic check, Linux runtime detection |
-| `storage.blood` | XDG config/session JSON persistence and Markdown export via `std.sys.Fs` and `std.sys.Env` |
-| `ai.blood` | Provider HTTPS client via system `curl` (`std.sys.Process`) using private temp files (`0700` dir) for payloads & auth headers |
-| `main.blood` | Entrypoint dispatching native desktop GUI, TUI fallback, and CLI subcommands |
-| `latent_tests.blood` | Unit tests, `std.sys.MemFs` storage tests, `tui.TestApp` tests, and `ui.Scene` headless desktop tests |
+| `workspace.blood` | Workspace root declaring `app` (and temporary `vendor/` packages) |
+| `app/package.blood` | Package manifest (`ui` + `tui` dependencies) |
+| `app/main.blood` | Entrypoint dispatching native desktop GUI, TUI fallback, and CLI subcommands |
+| `app/ui/desktop.blood` | Native Blood `pkg/ui` desktop window (`GuiState`, `GuiMsg`, `desktop_draw`, `desktop_on_live`) |
+| `app/ui/app.blood` | Terminal UI fallback (`pkg/tui`) with focused-field key/paste routing and responsive layout |
+| `app/core/types.blood` | Core types (`Provider`, `SttMode`, `AppConfig`, `MeetingSession`, `QuickAction`, `RuntimeInfo`) |
+| `app/core/prompt.blood` | Transcript truncation, system prompt composition, history sanitization, Markdown export, Gemini/OpenAI JSON builders & parsers |
+| `app/core/storage.blood` | XDG config/session JSON persistence and Markdown export via `std.sys.Fs` and `std.sys.Env` |
+| `app/core/ai.blood` | Provider HTTPS client via system `curl` (`std.sys.Process`) using private temp files (`0700` dir) for payloads & auth headers |
+| `app/platform/audio_linux.blood` | `pactl` source parser, Whisper silence-marker cleanup, RIFF/WAVE encoder, speech-energy detector, tool probing |
+| `app/platform/screen_linux.blood` | Wayland/X11 screenshot tool selection, PNG magic check, Linux runtime detection |
+| `app/tests/latent_tests.blood` | Unit tests, `std.sys.MemFs` storage tests, `tui.TestApp` tests, and `ui.Scene` headless desktop tests |
 
 ## Build & Run
 
-> **Temporary `vendor/` workaround (Blood `v0.0.23`):** Blood `v0.0.23` passes `-fno-gnu-inline-asm` when compiling C sources for external dependencies, which breaks `pkg/ui`'s Linux `UI_LINUX_DEP_LIB(...)` `__asm__(".section .deplibs,...")` macro. Until this is fixed upstream in `anomalyco/blood`, `workspace.blood` points to a locally vendored, patched copy of the `ui`/`tui` dependency closure under `vendor/` (kept out of git). Once addressed in a future Blood release, delete `vendor/` and `workspace.blood`, restore `source: .Blood` (with `allow_callbacks: ["blood_ui_live_relayout_cb"]` and the `tui`/`terminal` grant) in `package.blood`, and run `blood pkg lock`.
+> **Temporary `vendor/` workaround (Blood `v0.0.23`):** Blood `v0.0.23` passes `-fno-gnu-inline-asm` when compiling C sources for external dependencies, which breaks `pkg/ui`'s Linux `UI_LINUX_DEP_LIB(...)` `__asm__(".section .deplibs,...")` macro. Until this is fixed upstream in `anomalyco/blood`, `workspace.blood` points to a locally vendored, patched copy of the `ui`/`tui` dependency closure under `vendor/` (kept out of git). Once addressed in a future Blood release, delete `vendor/` and `workspace.blood`, restore `source: .Blood` (with `allow_callbacks: ["blood_ui_live_relayout_cb"]` and the `tui`/`terminal` grant) in `app/package.blood`, and run `blood pkg lock`.
 
 ```bash
 export PATH="$HOME/.blood/bin:$PATH"

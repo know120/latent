@@ -106,4 +106,4 @@ src-tauri/target/
 # Blood build & cache artifacts
 .blood/
 /latent-bin
-
+vendor/
