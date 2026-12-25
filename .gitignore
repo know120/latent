@@ -93,6 +93,7 @@ out/
 
 # Build output
 dist/
+target/
 
 # Rust / Tauri
 src-tauri/target/
