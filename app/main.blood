@@ -64,14 +64,23 @@ priv fn run_desktop_app() -> u8 needs { std.sys.Host, ui.WindowHost } {
     let cfg = load_config()
     let sessions = load_sessions()
     let runtime = detect_runtime_info()
-    let state = GuiState.new(move cfg, move sessions, move runtime)
-    let code = ui.run("Latent", 1120.0, 720.0, move state, desktop_draw, desktop_on_live)
-    if code == 2 {
+    let mode: ui.SurfaceMode = if cfg.always_on_top {
+        ui.SurfaceMode.FloatingPanel { focus: .Activating }
+    } else {
+        ui.SurfaceMode.Standard {}
+    }
+    let sh = ui.Window.open(560.0, 360.0, "Latent", ui.tokens.Theme.Dark, mode)
+    if !sh.is_open() {
         std.sys.Stdio.eprintln("error: could not open native desktop window (pkg/ui renderer unavailable).")
         std.sys.Stdio.eprintln("On Linux, pkg/ui needs Clang 19+, a Vulkan driver, wgpu-native v29, and Wayland/XCB/xkbcommon/FreeType/HarfBuzz/Fontconfig dev libraries.")
         std.sys.Stdio.eprintln("You can run the terminal UI fallback with: latent tui")
+        return 2
     }
-    code
+    defer sh.close()
+    let state = GuiState.new(move cfg, move sessions, move runtime)
+    let scene = ui.Scene.new<GuiMsg>(560.0, 360.0)
+    sh.run_with(mut scene, mut state, 16u64, desktop_draw, desktop_on_live)
+    0
 }
 
 priv fn run_tui_app() -> u8 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {

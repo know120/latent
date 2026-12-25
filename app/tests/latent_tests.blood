@@ -20,8 +20,12 @@ test "provider defaults and config normalization" {
     assert norm.openai.selected_model == "gpt-4.1-mini"
     assert norm.chunk_seconds == 15
 
-    let low = AppConfig { chunk_seconds: 1 }.normalized()
+    let low = AppConfig { chunk_seconds: 1, bg_opacity: 10 }.normalized()
     assert low.chunk_seconds == 3
+    assert low.bg_opacity == 40
+
+    let high = AppConfig { bg_opacity: 150 }.normalized()
+    assert high.bg_opacity == 100
 }
 
 test "config active key and model helpers" {
@@ -234,6 +238,9 @@ test "tui renders workspace interactions and settings modal" {
         capture_tool: .Some("grim")
     }
     let state = AppState.new(move cfg, move sessions, move runtime)
+    assert !state.show_left_panel && !state.show_right_panel
+    let _ = update(mut state, .ToggleLeftPanel)
+    let _ = update(mut state, .ToggleRightPanel)
     let app = tui.TestApp.new<Msg>(120, 34)
     app.draw { mut v => draw(mut state, mut v) }
 
@@ -335,6 +342,9 @@ test "desktop pkg/ui renders workspace handles field edits and settings modal" {
         capture_tool: .Some("grim")
     }
     let state = GuiState.new(move cfg, move sessions, move runtime)
+    assert !state.show_left_panel && !state.show_right_panel
+    let _ = desktop_update(mut state, .ToggleLeftPanel)
+    let _ = desktop_update(mut state, .ToggleRightPanel)
     let scene = ui.Scene.open<GuiMsg>(512, 1120.0, 720.0)
     let sh = ui.FakeShell {}
     let _ = scene.step_with(state, mut sh, ui.OutlineText {}, desktop_draw)
@@ -358,12 +368,24 @@ test "desktop pkg/ui renders workspace handles field edits and settings modal" {
     let _ = desktop_update(mut state, .ExportMarkdown)
     assert state.last_export_md.contains("Let's ship on Monday.")
 
-    // Open settings modal, switch provider, edit API key, save
+    // Open settings modal, switch provider, edit API key, toggle always-on-top & opacity, save
     let _ = desktop_update(mut state, .OpenSettings)
     assert state.settings_open
     let _ = desktop_update(mut state, .ToggleProvider)
     assert state.cfg.active_provider == .OpenAi
     let _ = desktop_update(mut state, .ApiKeyChanged("sk-gui-test"))
+    let _ = desktop_update(mut state, .ToggleAlwaysOnTop)
+    assert state.cfg.always_on_top
+    let _ = desktop_update(mut state, .OpacityDec)
+    assert state.cfg.bg_opacity == 80
+    for _ in 0..20 {
+        let _ = desktop_update(mut state, .OpacityDec)
+    }
+    assert state.cfg.bg_opacity == 40
+    for _ in 0..20 {
+        let _ = desktop_update(mut state, .OpacityInc)
+    }
+    assert state.cfg.bg_opacity == 100
     let _ = desktop_update(mut state, .SaveSettings)
     assert !state.settings_open
     assert state.cfg.openai.api_key == "sk-gui-test"
@@ -376,6 +398,8 @@ test "desktop submits prompt transcript and rename on Enter" {
     let cfg = AppConfig.default_config()
     let sessions = default_sessions()
     let state = GuiState.new(move cfg, move sessions, default_runtime_info())
+    let _ = desktop_update(mut state, .ToggleLeftPanel)
+    let _ = desktop_update(mut state, .ToggleRightPanel)
     let scene = ui.Scene.open<GuiMsg>(512, 1120.0, 720.0)
     let sh = ui.FakeShell {}
     let _ = scene.step_with(state, mut sh, ui.OutlineText {}, desktop_draw)
@@ -432,7 +456,10 @@ test "desktop hides panels renames and removes meetings" {
     let cfg = AppConfig.default_config()
     let sessions = default_sessions()
     let state = GuiState.new(move cfg, move sessions, default_runtime_info())
-    let scene = ui.Scene.open<GuiMsg>(512, 1120.0, 720.0)
+    assert !state.show_left_panel && !state.show_right_panel
+    let _ = desktop_update(mut state, .ToggleLeftPanel)
+    let _ = desktop_update(mut state, .ToggleRightPanel)
+    let scene = ui.Scene.open<GuiMsg>(512, 560.0, 360.0)
     let sh = ui.FakeShell {}
     let _ = scene.step_with(state, mut sh, ui.OutlineText {}, desktop_draw)
 
@@ -494,6 +521,9 @@ test "tui hides panels renames and removes meetings" {
     let cfg = AppConfig.default_config()
     let sessions = default_sessions()
     let state = AppState.new(move cfg, move sessions, default_runtime_info())
+    assert !state.show_left_panel && !state.show_right_panel
+    let _ = update(mut state, .ToggleLeftPanel)
+    let _ = update(mut state, .ToggleRightPanel)
     let empty_rx: [u8; 0] = []
     let app = tui.TestApp.new<Msg>(120, 34)
 

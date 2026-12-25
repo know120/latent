@@ -74,6 +74,7 @@ pub struct AppConfig {
     pub google: ProviderConfig = ProviderConfig { selected_model: "gemini-2.5-flash" }
     pub openai: ProviderConfig = ProviderConfig { selected_model: "gpt-4.1-mini" }
     pub always_on_top: bool = false
+    pub bg_opacity: u64 = 85
     pub include_transcript: bool = true
     pub system_prompt: str = ""
     pub stt_mode: SttMode = .Cloud
@@ -129,6 +130,11 @@ pub fn AppConfig.normalized(move c: AppConfig) -> AppConfig {
         out.chunk_seconds = 3
     } else if out.chunk_seconds > 15 {
         out.chunk_seconds = 15
+    }
+    if out.bg_opacity < 40 {
+        out.bg_opacity = 40
+    } else if out.bg_opacity > 100 {
+        out.bg_opacity = 100
     }
     move out
 }

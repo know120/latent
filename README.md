@@ -7,7 +7,7 @@ A Linux-first, real-time AI meeting assistant rewritten from scratch in **Blood*
 ## UI Modes
 
 - **Native Desktop Window (`pkg/ui`) — default (`latent` or `latent gui`)**:
-  - 3-column GPU-accelerated desktop app (`1120 × 720` dark theme) with **Meetings** sidebar, **Assistant** chat with 5 quick actions + native editable composer (`v.field` with caret, selection, copy/cut/paste, undo/redo), and tabbed **Transcript / Notes** pane.
+  - 3-column GPU-accelerated desktop app (`560 × 360` compact dark translucent theme, left & right panels hidden by default) with **Meetings** sidebar, **Assistant** chat with 5 quick actions + native editable composer (`v.field` with caret, selection, copy/cut/paste, undo/redo), and tabbed **Transcript / Notes** pane.
   - Centered **Settings** modal (`Cmd/Ctrl+S`) for provider switching (Gemini / OpenAI), API key, model ID, system prompt, STT mode, chunk interval, and Linux runtime diagnostics.
   - Shortcuts: `Cmd/Ctrl+S` Settings, `Cmd/Ctrl+N` New meeting, `Cmd/Ctrl+T` Switch Transcript/Notes, `Cmd/Ctrl+E` Export Markdown, `Esc` Close Settings.
 - **Terminal UI Fallback (`pkg/tui`) — `latent tui`**:

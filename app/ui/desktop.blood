@@ -29,6 +29,9 @@ pub enum GuiMsg {
     ModelChanged(str)
     SystemPromptChanged(str)
     ToggleSttMode
+    ToggleAlwaysOnTop
+    OpacityDec
+    OpacityInc
     ChunkDec
     ChunkInc
     SaveSettings
@@ -42,8 +45,8 @@ pub struct GuiState {
     pub active_idx: u64 = 0
     pub context_tab: u64 = 0
     pub speaker: Speaker = .Others
-    pub show_left_panel: bool = true
-    pub show_right_panel: bool = true
+    pub show_left_panel: bool = false
+    pub show_right_panel: bool = false
     pub rename_open: bool = false
     pub rename_target_idx: u64 = 0
     pub rename_draft: str = ""
@@ -358,6 +361,24 @@ pub fn desktop_update(mut s: GuiState, move msg: GuiMsg) -> str {
         .ToggleSttMode => {
             s.cfg.stt_mode = s.cfg.stt_mode.toggle()
         }
+        .ToggleAlwaysOnTop => {
+            s.cfg.always_on_top = !s.cfg.always_on_top
+            s.status = if s.cfg.always_on_top { "Always on top: on (restart to apply)" } else { "Always on top: off (restart to apply)" }
+        }
+        .OpacityDec => {
+            if s.cfg.bg_opacity >= 45 {
+                s.cfg.bg_opacity -= 5
+            } else {
+                s.cfg.bg_opacity = 40
+            }
+        }
+        .OpacityInc => {
+            if s.cfg.bg_opacity <= 95 {
+                s.cfg.bg_opacity += 5
+            } else {
+                s.cfg.bg_opacity = 100
+            }
+        }
         .ChunkDec => {
             if s.cfg.chunk_seconds > 3 {
                 s.cfg.chunk_seconds -= 1
@@ -455,31 +476,36 @@ pub fn desktop_on_live(
 /// Render the native Blood GPU desktop window for Latent.
 pub fn desktop_draw(s: GuiState, mut v: ui.View<GuiMsg>) {
     let t = ui.Theme.dark()
-    let root_st = v.style(ui.Style { bg: .Some(t.bg) })
-    let side_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(14.0) })
-    let center_st = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(16.0) })
-    let right_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(14.0) })
+    let bg_pct: f32 = if s.cfg.bg_opacity < 40 { 40.0 } else if s.cfg.bg_opacity > 100 { 100.0 } else { s.cfg.bg_opacity.to_f32() }
+    let bg_alpha: f32 = bg_pct / 100.0
+    let pane_alpha: f32 = if bg_alpha < 1.0 { bg_alpha * 0.90 } else { 1.0 }
+    let surface_alpha: f32 = if bg_alpha < 1.0 { bg_alpha * 0.94 } else { 1.0 }
+    let card_alpha: f32 = if bg_alpha < 0.85 { 0.85 } else { bg_alpha }
+    let root_st = v.style(ui.Style { bg: .Some(t.bg.with_alpha(pane_alpha)) })
+    let side_st = v.style(ui.Style { bg: .Some(t.surface.with_alpha(surface_alpha)), pad: ui.Insets.all(14.0) })
+    let center_st = v.style(ui.Style { bg: .Some(t.bg.with_alpha(pane_alpha)), pad: ui.Insets.all(16.0) })
+    let right_st = v.style(ui.Style { bg: .Some(t.surface.with_alpha(surface_alpha)), pad: ui.Insets.all(14.0) })
     let h1_st = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
     let h2_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
     let muted_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
     let body_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.text) })
     let input_st = v.style(ui.Style {
         radius: 8.0
-        bg: .Some(t.surface)
+        bg: .Some(t.surface.with_alpha(card_alpha))
         border_w: 1.0
         border: .Some(t.border)
         pad: ui.Insets.xy(10.0, 6.0)
     })
     let user_card_st = v.style(ui.Style {
         radius: 10.0
-        bg: .Some(t.accent.with_alpha(0.14))
+        bg: .Some(t.accent.with_alpha(0.18))
         border_w: 1.0
         border: .Some(t.accent.with_alpha(0.35))
         pad: ui.Insets.all(12.0)
     })
     let ai_card_st = v.style(ui.Style {
         radius: 10.0
-        bg: .Some(t.surface)
+        bg: .Some(t.surface.with_alpha(card_alpha))
         border_w: 1.0
         border: .Some(t.border)
         pad: ui.Insets.all(12.0)
@@ -493,7 +519,7 @@ pub fn desktop_draw(s: GuiState, mut v: ui.View<GuiMsg>) {
     })
     let tr_card_st = v.style(ui.Style {
         radius: 8.0
-        bg: .Some(t.bg)
+        bg: .Some(t.bg.with_alpha(card_alpha))
         border_w: 1.0
         border: .Some(t.border)
         pad: ui.Insets.all(10.0)
@@ -861,7 +887,32 @@ pub fn desktop_draw(s: GuiState, mut v: ui.View<GuiMsg>) {
                         ui.kit.button(mut v, "chunk-inc", "+", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .ChunkInc)
                     }
 
+                    v.row("set-aot-row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("set-aot-lbl", "Always on top: ${gui_bool(s.cfg.always_on_top)}", body_st)
+                        v.space()
+                        ui.kit.button(
+                            mut v,
+                            "aot-toggle",
+                            "Toggle",
+                            ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
+                            .Dark,
+                            .ToggleAlwaysOnTop,
+                        )
+                    }
+
+                    v.row("set-opacity-row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("set-opacity-lbl", "Window opacity: ${s.cfg.bg_opacity}%", body_st)
+                        v.space()
+                        ui.kit.button(mut v, "opacity-dec", "-", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .OpacityDec)
+                        ui.kit.button(mut v, "opacity-inc", "+", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .OpacityInc)
+                    }
+
                     ui.kit.divider_h(mut v, "set-div-2", .Dark)
+                    v.text(
+                        "diag-note",
+                        "Opacity applies live on draggable windows. Always on top uses FloatingPanel on restart (Hyprland: Super+O floats+pins; screen-share hiding needs compositor rules).",
+                        muted_st,
+                    )
                     v.text(
                         "diag-1",
                         "Host: ${s.runtime.os_name} (${s.runtime.session_type})  ·  pactl: ${gui_bool(s.runtime.pactl_available)}  ·  parec: ${gui_bool(s.runtime.parec_available)}",

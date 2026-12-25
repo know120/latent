@@ -49,8 +49,8 @@ pub struct AppState {
     pub active_idx: u64 = 0
     pub context_tab: u64 = 0
     pub speaker: Speaker = .Others
-    pub show_left_panel: bool = true
-    pub show_right_panel: bool = true
+    pub show_left_panel: bool = false
+    pub show_right_panel: bool = false
     pub rename_open: bool = false
     pub rename_target_idx: u64 = 0
     pub settings_open: bool = false
