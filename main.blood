@@ -1,0 +1,163 @@
+namespace latent
+
+priv fn println_out(s: str) needs { std.sys.Stdio } {
+    let line = "$s\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line)) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("error: failed to write stdout")
+    }
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    println_out("Latent (Blood Edition) — Linux-first real-time AI meeting assistant")
+    println_out("")
+    println_out("Usage:")
+    println_out("  latent                         Launch interactive terminal UI")
+    println_out("  latent tui                     Launch interactive terminal UI")
+    println_out("  latent ask <prompt...>         Send a prompt using saved config & meeting context")
+    println_out("  latent action <id>             Run quick action (reply|ask|summarize|explain|actions)")
+    println_out("  latent sources                 List PipeWire/PulseAudio sources via pactl")
+    println_out("  latent export                  Print active meeting session as Markdown")
+    println_out("  latent info                    Show Linux runtime & tool detection diagnostics")
+    println_out("  latent help                    Show this help message")
+}
+
+priv fn join_args_from(start: u64) -> str needs { std.sys.Env } {
+    let out = ""
+    let i = start
+    loop {
+        match std.sys.Env.arg(i) {
+            .Some(a) => {
+                if !out.is_empty() {
+                    out.push(" ")
+                }
+                out.push(a)
+                i += 1
+            }
+            .None => break
+        }
+    }
+    move out
+}
+
+priv fn run_cli_ask(prompt: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let cfg = load_config()
+    let sessions = load_sessions()
+    let (sys_prompt, history) = if sessions.get_view(0) is .Some(sess) {
+        let tr = if cfg.include_transcript { sess.transcript_text() } else { "" }
+        (build_system_prompt(cfg.system_prompt, sess.context, tr), sess.messages.clone())
+    } else {
+        let empty_hist: Vec<MessageEntry> = []
+        (DEFAULT_SYSTEM_PROMPT, empty_hist)
+    }
+    let reply = ask_ai(cfg, sys_prompt, history, prompt, "") catch {
+        AiError { message } => {
+            std.sys.Stdio.eprintln("error: $message")
+            return 1
+        }
+    }
+    println_out(reply)
+    0
+}
+
+priv fn run_tui_app() -> u8 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    let cfg = load_config()
+    let sessions = load_sessions()
+    let runtime = detect_runtime_info()
+    let config = tui.RunConfig { title: "Latent" }
+    let rt = tui.Runtime.new<Msg>(110, 32, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(32)
+    defer std.sync.Channel.release(inbox)
+
+    let state = AppState.new(move cfg, move sessions, move runtime)
+    let status = tui.run(
+        mut rt,
+        mut state,
+        config,
+        wake,
+        inbox,
+        { mut s, mut v => draw(mut s, mut v) },
+        { mut s, move msg =>
+            let act = update(mut s, move msg)
+            flush_effects(mut s)
+            act
+        },
+        { mut s, ev, _ =>
+            let act = on_key(mut s, ev)
+            flush_effects(mut s)
+            act
+        },
+    )
+    if status == 0 { 0 } else { 1 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+        let cmd = std.sys.Env.arg(0) ?? "tui"
+        if cmd == "help" || cmd == "--help" || cmd == "-h" {
+            print_usage()
+            return 0
+        }
+        if cmd == "info" {
+            let info = detect_runtime_info()
+            let whisper = match info.whisper_bin { .Some(w) => w.clone(), .None => "none" }
+            let capture = match info.capture_tool { .Some(c) => c.clone(), .None => "none" }
+            println_out("os: ${info.os_name}")
+            println_out("session_type: ${info.session_type}")
+            println_out("pactl: ${info.pactl_available}")
+            println_out("parec: ${info.parec_available}")
+            println_out("whisper_bin: $whisper")
+            println_out("capture_tool: $capture")
+            return 0
+        }
+        if cmd == "sources" {
+            let sources = list_audio_sources()
+            if sources.len() == 0 {
+                println_out("No PulseAudio/PipeWire sources detected.")
+                return 0
+            }
+            for i in 0..sources.len() {
+                if sources.get_view(i) is .Some(src) {
+                    let kind = match src.kind { .Mic => "mic", .Monitor => "monitor" }
+                    println_out("[$kind] ${src.label} (${src.id})")
+                }
+            }
+            return 0
+        }
+        if cmd == "export" {
+            let sessions = load_sessions()
+            if sessions.get_view(0) is .Some(sess) {
+                println_out(session_to_markdown(sess))
+            }
+            return 0
+        }
+        if cmd == "ask" {
+            let prompt = join_args_from(1)
+            if prompt.trim().is_empty() {
+                std.sys.Stdio.eprintln("usage: latent ask <prompt...>")
+                return 1
+            }
+            return run_cli_ask(prompt)
+        }
+        if cmd == "action" {
+            let action_id = std.sys.Env.arg(1) ?? ""
+            let actions = quick_actions()
+            for i in 0..actions.len() {
+                if actions.get_view(i) is .Some(a) {
+                    if a.id == action_id {
+                        return run_cli_ask(a.prompt)
+                    }
+                }
+            }
+            std.sys.Stdio.eprintln("unknown action '$action_id' (expected: reply|ask|summarize|explain|actions)")
+            return 1
+        }
+        if cmd == "tui" {
+            return run_tui_app()
+        }
+        std.sys.Stdio.eprintln("unknown subcommand '$cmd'")
+        print_usage()
+        1
+    }
+}

@@ -1,0 +1,131 @@
+namespace latent
+
+/// Parse `pactl list sources short` output into mic and system-audio monitor entries.
+pub fn parse_pactl_sources(stdout: str) -> Vec<AudioSource> {
+    let out: Vec<AudioSource> = []
+    let lines = stdout.lines()
+    for i in 0..lines.len() {
+        if lines.get_cloned(i) is .Some(line) {
+            let cols = line.split("\t")
+            if cols.len() >= 2 {
+                if cols.get_cloned(1) is .Some(raw_id) {
+                    let id = raw_id.trim()
+                    if !id.is_empty() {
+                        let is_mon = id.ends_with(".monitor")
+                        let kind = if is_mon { AudioKind.Monitor } else { AudioKind.Mic }
+                        let label = id
+                            .replace(".monitor", "")
+                            .replace("alsa_input.", "")
+                            .replace("alsa_output.", "")
+                            .replace(".", " ")
+                        out.push(AudioSource { id, label, kind })
+                    }
+                }
+            }
+        }
+    }
+    move out
+}
+
+/// Remove common Whisper silence markers from transcription output.
+pub fn clean_transcript_text(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    if trimmed == "[BLANK_AUDIO]" || trimmed == "(blank audio)" || trimmed == "[silence]" || trimmed == "(silence)" || trimmed == "[music]" || trimmed == "(music)" {
+        return ""
+    }
+    let out = ""
+    let lines = trimmed.lines()
+    for i in 0..lines.len() {
+        if lines.get_view(i) is .Some(line) {
+            let l = line.trim()
+            if !l.is_empty() && l != "[BLANK_AUDIO]" {
+                if !out.is_empty() {
+                    out.push(" ")
+                }
+                out.push(l)
+            }
+        }
+    }
+    move out
+}
+
+/// Build a valid 44-byte RIFF/WAVE header around raw signed 16-bit little-endian PCM bytes.
+pub fn pcm_to_wav(pcm: [u8], sample_rate: u32, channels: u16) -> Vec<u8> {
+    let bits_per_sample: u16 = 16
+    let byte_rate = sample_rate * channels.to_u32() * (bits_per_sample / 8).to_u32()
+    let block_align = channels * (bits_per_sample / 8)
+    let data_len = pcm.len().to_u32()
+    let riff_len = 36 + data_len
+
+    let b = std.bytes.Bytes.with_capacity(44 + pcm.len())
+    b.push_str("RIFF")
+    b.push_u32_le(riff_len)
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1)
+    b.push_u16_le(channels)
+    b.push_u32_le(sample_rate)
+    b.push_u32_le(byte_rate)
+    b.push_u16_le(block_align)
+    b.push_u16_le(bits_per_sample)
+    b.push_str("data")
+    b.push_u32_le(data_len)
+    b.push_bytes(pcm)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Return true when raw signed 16-bit LE PCM exceeds a simple mean-abs energy threshold.
+pub fn has_speech_energy(pcm: [u8], threshold: u64) -> bool {
+    let samples = pcm.len() / 2
+    if samples == 0 {
+        return false
+    }
+    let sum: u64 = 0
+    for i in 0..samples {
+        let lo = pcm[i * 2].to_u16()
+        let hi = pcm[i * 2 + 1].to_u16()
+        let raw = (lo | (hi << 8)).to_i16().to_i64()
+        let mag = if raw < 0 { (-raw).to_u64() } else { raw.to_u64() }
+        sum += mag
+    }
+    (sum / samples) >= threshold
+}
+
+/// Check if a command exists on PATH using `which`.
+pub fn command_exists(bin: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("which")
+    std.sys.arg(mut cmd, bin)
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return false
+        std.sys.Nonzero { .. } => return false
+    }
+    true
+}
+
+/// Probe Linux PipeWire/PulseAudio sources via `pactl list sources short`.
+pub fn list_audio_sources() -> Vec<AudioSource> needs { std.sys.Process } {
+    let cmd = std.sys.command("pactl")
+    std.sys.arg(mut cmd, "list")
+    std.sys.arg(mut cmd, "sources")
+    std.sys.arg(mut cmd, "short")
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return []
+        std.sys.Nonzero { .. } => return []
+    }
+    parse_pactl_sources(out.stdout)
+}
+
+/// Detect local offline `whisper-cli` / `whisper-cpp` binary on PATH.
+pub fn detect_whisper_bin() -> Option<str> needs { std.sys.Process } {
+    if command_exists("whisper-cli") {
+        .Some("whisper-cli")
+    } else if command_exists("whisper-cpp") {
+        .Some("whisper-cpp")
+    } else {
+        .None
+    }
+}

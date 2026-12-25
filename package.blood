@@ -1,0 +1,12 @@
+Package {
+    name: "latent"
+    version: "0.3.0"
+    entry: "latent.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+    ]
+    grants: [
+        Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }
+    ]
+}

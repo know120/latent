@@ -1,0 +1,235 @@
+namespace latent
+
+pub const MAX_TRANSCRIPT_CHARS: u64 = 12_000
+
+/// Truncate long meeting transcripts to the most recent `max_chars` bytes,
+/// aligned to a newline boundary when possible so speaker lines stay intact.
+pub fn truncate_transcript(transcript: str, max_chars: u64) -> str {
+    let trimmed = transcript.trim()
+    if trimmed.len() <= max_chars {
+        return trimmed
+    }
+    let raw_start = trimmed.len() - max_chars
+    let start = trimmed.floor_char_boundary(raw_start)
+    let tail = trimmed[start..trimmed.len()]
+    let nl = tail.find("\n") catch { NotFound {} => return "[...earlier transcript omitted...]\n$tail" }
+    let after = tail[nl + 1..tail.len()]
+    "[...earlier transcript omitted...]\n$after"
+}
+
+/// Build the full system prompt combining instructions, meeting notes, and recent transcript.
+pub fn build_system_prompt(custom_prompt: str, meeting_context: str, transcript: str) -> str {
+    let out = if custom_prompt.trim().is_empty() {
+        DEFAULT_SYSTEM_PROMPT
+    } else {
+        custom_prompt.trim()
+    }
+    if !meeting_context.trim().is_empty() {
+        out.push("\n\n## Meeting Context & Notes\n")
+        out.push(meeting_context.trim())
+    }
+    if !transcript.trim().is_empty() {
+        let bounded = truncate_transcript(transcript, MAX_TRANSCRIPT_CHARS)
+        out.push("\n\n## Recent Meeting Transcript\n")
+        out.push(bounded)
+    }
+    move out
+}
+
+/// Drop error/empty entries and remove a duplicate trailing user message.
+pub fn sanitize_history(history: Vec<MessageEntry>, user_message: str) -> Vec<MessageEntry> {
+    let cleaned: Vec<MessageEntry> = []
+    for i in 0..history.len() {
+        if history.get_view(i) is .Some(m) {
+            let keep_role = match m.role {
+                .User => true
+                .Model => true
+                .Error => false
+            }
+            if keep_role && !m.text.trim().is_empty() {
+                cleaned.push(MessageEntry { role: m.role, text: m.text.clone(), has_image: m.has_image })
+            }
+        }
+    }
+    if cleaned.len() > 0 {
+        if cleaned.get_view(cleaned.len() - 1) is .Some(last) {
+            let is_dup = match last.role {
+                .User => last.text.trim() == user_message.trim()
+                .Model => false
+                .Error => false
+            }
+            if is_dup {
+                let _ = cleaned.pop() catch { NotFound {} => MessageEntry { role: .User, text: "" } }
+            }
+        }
+    }
+    move cleaned
+}
+
+/// Format an entire meeting session as clean Markdown notes.
+pub fn session_to_markdown(s: MeetingSession) -> str {
+    let out = "# ${s.title}"
+    if !s.context.trim().is_empty() {
+        out.push("\n\n## Meeting Context & Notes\n")
+        out.push(s.context.trim())
+    }
+    if s.transcript.len() > 0 {
+        out.push("\n\n## Transcript")
+        for i in 0..s.transcript.len() {
+            if s.transcript.get_view(i) is .Some(t) {
+                out.push("\n- **${t.speaker.label()}**: ${t.text}")
+            }
+        }
+    }
+    if s.messages.len() > 0 {
+        out.push("\n\n## Assistant Q&A")
+        for i in 0..s.messages.len() {
+            if s.messages.get_view(i) is .Some(m) {
+                match m.role {
+                    .Error => {}
+                    .User => {
+                        out.push("\n\n### You\n")
+                        out.push(m.text)
+                        if m.has_image {
+                            out.push("\n_[Screenshot attached]_")
+                        }
+                    }
+                    .Model => {
+                        out.push("\n\n### Latent\n")
+                        out.push(m.text)
+                    }
+                }
+            }
+        }
+    }
+    move out
+}
+
+/// Append a properly escaped JSON string literal to `b`.
+priv fn push_json_str(mut b: std.bytes.Bytes, s: str) {
+    let opts = std.json.PutStrOptions {}
+    std.json.push_str_with(mut b, s, opts)
+}
+
+/// Build Google Gemini `generateContent` JSON request body with `systemInstruction`.
+pub fn build_gemini_body(
+    system_prompt: str,
+    history: Vec<MessageEntry>,
+    user_message: str,
+    image_b64: str,
+) -> str {
+    let clean = sanitize_history(history, user_message)
+    let b = std.bytes.Bytes.with_capacity(512)
+    b.push_str("{\"systemInstruction\":{\"parts\":[{\"text\":")
+    push_json_str(mut b, system_prompt)
+    b.push_str("}]},\"contents\":[")
+
+    for i in 0..clean.len() {
+        if clean.get_view(i) is .Some(m) {
+            if i > 0 {
+                b.push_byte(',')
+            }
+            let role = match m.role {
+                .User => "user"
+                .Model => "model"
+                .Error => "model"
+            }
+            b.push_str("{\"role\":\"$role\",\"parts\":[{\"text\":")
+            push_json_str(mut b, m.text)
+            b.push_str("}]}")
+        }
+    }
+
+    if clean.len() > 0 {
+        b.push_byte(',')
+    }
+    b.push_str("{\"role\":\"user\",\"parts\":[{\"text\":")
+    push_json_str(mut b, user_message)
+    b.push_byte('}')
+    if !image_b64.trim().is_empty() {
+        b.push_str(",{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":")
+        push_json_str(mut b, image_b64.trim())
+        b.push_str("}}")
+    }
+    b.push_str("]}]}")
+    b.to_str() catch { std.Malformed {} => "{}" }
+}
+
+/// Build OpenAI `/v1/chat/completions` JSON request body.
+/// Uses `developer` role automatically for `o1`/`o3` reasoning models.
+pub fn build_openai_body(
+    model_name: str,
+    system_prompt: str,
+    history: Vec<MessageEntry>,
+    user_message: str,
+    image_b64: str,
+) -> str {
+    let clean = sanitize_history(history, user_message)
+    let sys_role = if model_name.starts_with("o1") || model_name.starts_with("o3") {
+        "developer"
+    } else {
+        "system"
+    }
+
+    let b = std.bytes.Bytes.with_capacity(512)
+    b.push_str("{\"model\":")
+    push_json_str(mut b, model_name)
+    b.push_str(",\"messages\":[{\"role\":\"$sys_role\",\"content\":")
+    push_json_str(mut b, system_prompt)
+    b.push_byte('}')
+
+    for i in 0..clean.len() {
+        if clean.get_view(i) is .Some(m) {
+            let role = match m.role {
+                .User => "user"
+                .Model => "assistant"
+                .Error => "assistant"
+            }
+            b.push_str(",{\"role\":\"$role\",\"content\":")
+            push_json_str(mut b, m.text)
+            b.push_byte('}')
+        }
+    }
+
+    b.push_str(",{\"role\":\"user\",\"content\":")
+    if !image_b64.trim().is_empty() {
+        b.push_str("[{\"type\":\"text\",\"text\":")
+        push_json_str(mut b, user_message)
+        b.push_str("},{\"type\":\"image_url\",\"image_url\":{\"url\":")
+        let uri = "data:image/png;base64,${image_b64.trim()}"
+        push_json_str(mut b, uri)
+        b.push_str("}}]")
+    } else {
+        push_json_str(mut b, user_message)
+    }
+    b.push_str("}]}")
+    b.to_str() catch { std.Malformed {} => "{}" }
+}
+
+/// Extract concatenated assistant text from a Gemini `generateContent` JSON response.
+pub fn extract_gemini_text(json_str: str) -> str fails { std.json.Bad } {
+    let root = std.json.Cursor.new(std.bytes.of_str(json_str))
+    let candidates = root.field("candidates")?
+    let first = candidates.index(0)?
+    let content = first.field("content")?
+    let parts = content.field("parts")?
+    let out = ""
+    let idx: u64 = 0
+    loop {
+        let p = parts.index(idx) catch { std.json.Bad {} => break }
+        let t = p.field("text") catch { std.json.Bad {} => { idx += 1; continue } }
+        let s = t.as_str() catch { std.json.Bad {} => { idx += 1; continue } }
+        out.push(s)
+        idx += 1
+    }
+    move out
+}
+
+/// Extract assistant text from an OpenAI `/v1/chat/completions` JSON response.
+pub fn extract_openai_text(json_str: str) -> str fails { std.json.Bad } {
+    let root = std.json.Cursor.new(std.bytes.of_str(json_str))
+    let choices = root.field("choices")?
+    let first = choices.index(0)?
+    let msg = first.field("message")?
+    msg.field("content")?.as_str()?
+}

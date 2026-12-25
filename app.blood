@@ -1,0 +1,597 @@
+namespace latent
+
+/// Interactive UI messages for the Latent TUI workspace.
+@derive(Copy, Eq)
+pub enum Msg {
+    NewMeeting
+    SelectMeeting(u64)
+    RunQuickAction(u64)
+    SendPrompt
+    AddTranscript
+    ToggleSpeaker
+    ToggleContextTab
+    ClearTranscript
+    ExportMarkdown
+    OpenSettings
+    CloseSettings
+    ToggleProvider
+    ToggleSttMode
+    ChunkDec
+    ChunkInc
+    SaveSettings
+    QuitApp
+}
+
+/// Complete client state for the Latent meeting assistant TUI.
+pub struct AppState {
+    pub cfg: AppConfig
+    pub sessions: Vec<MeetingSession>
+    pub active_idx: u64 = 0
+    pub context_tab: u64 = 0
+    pub speaker: Speaker = .Others
+    pub settings_open: bool = false
+    pub status: str = "Ready"
+    pub runtime: RuntimeInfo
+    pub last_export_md: str = ""
+    pub pending_prompt: str = ""
+    pub pending_export: bool = false
+    pub pending_save_config: bool = false
+    pub pending_save_sessions: bool = false
+    pub prompt_input: tui.TextInputState
+    pub transcript_input: tui.TextInputState
+    pub notes_input: tui.TextInputState
+    pub api_key_input: tui.TextInputState
+    pub model_input: tui.TextInputState
+    pub system_prompt_input: tui.TextInputState
+}
+
+pub fn default_runtime_info() -> RuntimeInfo {
+    RuntimeInfo {
+        os_name: "linux"
+        session_type: "unknown"
+        pactl_available: false
+        parec_available: false
+        whisper_bin: .None
+        capture_tool: .None
+    }
+}
+
+pub fn AppState.new(move cfg: AppConfig, move sessions: Vec<MeetingSession>, move runtime: RuntimeInfo) -> AppState {
+    let list = if sessions.len() == 0 { default_sessions() } else { move sessions }
+    let model_input = tui.TextInputState.single_line()
+    model_input.set_text(cfg.active_model())
+    let api_key_input = tui.TextInputState.single_line()
+    api_key_input.set_text(cfg.active_api_key())
+    let system_prompt_input = tui.TextInputState.single_line()
+    system_prompt_input.set_text(cfg.system_prompt.clone())
+    let notes_input = tui.TextInputState.single_line()
+    if list.get_view(0) is .Some(first) {
+        notes_input.set_text(first.context.clone())
+    }
+    let has_key = !cfg.active_api_key().trim().is_empty()
+    let status = if has_key { "Ready" } else { "No API key (press s)" }
+    AppState {
+        cfg
+        sessions: list
+        runtime
+        status
+        prompt_input: tui.TextInputState.single_line()
+        transcript_input: tui.TextInputState.single_line()
+        notes_input
+        api_key_input
+        model_input
+        system_prompt_input
+    }
+}
+
+pub fn AppState.active_session_title(s: AppState) -> str {
+    if s.sessions.get_view(s.active_idx) is .Some(sess) {
+        sess.title.clone()
+    } else {
+        "Meeting"
+    }
+}
+
+pub fn AppState.active_system_prompt(s: AppState) -> str {
+    let ctx = if s.sessions.get_view(s.active_idx) is .Some(sess) { sess.context.clone() } else { "" }
+    let tr = if s.cfg.include_transcript {
+        if s.sessions.get_view(s.active_idx) is .Some(sess) { sess.transcript_text() } else { "" }
+    } else {
+        ""
+    }
+    build_system_prompt(s.cfg.system_prompt, ctx, tr)
+}
+
+pub fn AppState.export_active_markdown(mut s: AppState) -> str {
+    if s.sessions.get_view(s.active_idx) is .Some(sess) {
+        let md = session_to_markdown(sess)
+        s.last_export_md = md.clone()
+        s.status = "Exported Markdown (${md.len()} bytes)"
+        move md
+    } else {
+        ""
+    }
+}
+
+pub fn AppState.push_message(mut s: AppState, role: MessageRole, text: str) {
+    if s.active_idx < s.sessions.len() {
+        s.sessions[s.active_idx].messages.push(MessageEntry { role, text: text.clone() })
+    }
+}
+
+pub fn AppState.push_transcript(mut s: AppState, speaker: Speaker, text: str) {
+    let cleaned = clean_transcript_text(text)
+    if cleaned.is_empty() {
+        return
+    }
+    if s.active_idx < s.sessions.len() {
+        s.sessions[s.active_idx].transcript.push(TranscriptEntry { speaker, text: cleaned })
+    }
+    s.pending_save_sessions = true
+    s.status = "Added ${speaker.label()} line"
+}
+
+pub fn AppState.load_settings_inputs(mut s: AppState) {
+    s.api_key_input.set_text(s.cfg.active_api_key())
+    s.model_input.set_text(s.cfg.active_model())
+    s.system_prompt_input.set_text(s.cfg.system_prompt.clone())
+}
+
+pub fn AppState.load_notes_input(mut s: AppState) {
+    if s.sessions.get_view(s.active_idx) is .Some(sess) {
+        s.notes_input.set_text(sess.context.clone())
+    }
+}
+
+priv fn mask_key(key: str) -> str {
+    let k = key.trim()
+    if k.is_empty() {
+        "unset"
+    } else if k.len() <= 8 {
+        "set (****)"
+    } else {
+        let tail = k[k.len() - 4..k.len()]
+        "set (****$tail)"
+    }
+}
+
+priv fn bool_badge(ok: bool) -> str {
+    if ok { "yes" } else { "no" }
+}
+
+priv fn opt_label(val: Option<str>) -> str {
+    match val {
+        .Some(v) => v.clone()
+        .None => "none"
+    }
+}
+
+/// Pure state transition handler for UI messages (safe for headless `TestApp` tests).
+pub fn update(mut s: AppState, move msg: Msg) -> tui.Action {
+    match msg {
+        .QuitApp => .Quit
+        .NewMeeting => {
+            let next_num = s.sessions.len() + 1
+            s.sessions.push(MeetingSession.new("meeting-$next_num", "Meeting $next_num"))
+            s.active_idx = s.sessions.len() - 1
+            s.load_notes_input()
+            s.pending_save_sessions = true
+            s.status = "Created Meeting $next_num"
+            .Redraw
+        }
+        .SelectMeeting(idx) => {
+            if idx < s.sessions.len() {
+                s.active_idx = idx
+                s.load_notes_input()
+                s.status = "Switched to ${s.active_session_title()}"
+            }
+            .Redraw
+        }
+        .RunQuickAction(idx) => {
+            let actions = quick_actions()
+            if actions.get_view(idx) is .Some(a) {
+                let p = a.prompt.clone()
+                s.push_message(.User, p.clone())
+                s.pending_prompt = p
+                s.pending_save_sessions = true
+                s.status = "Running: ${a.label}"
+            }
+            .Redraw
+        }
+        .SendPrompt => {
+            let text = s.prompt_input.text().trim()
+            if text.is_empty() {
+                s.status = "Type a question first"
+                return .Redraw
+            }
+            s.prompt_input.clear()
+            s.push_message(.User, text.clone())
+            s.pending_prompt = text
+            s.pending_save_sessions = true
+            s.status = "Sending to ${s.cfg.active_provider.label()}..."
+            .Redraw
+        }
+        .AddTranscript => {
+            let line = s.transcript_input.text()
+            if line.trim().is_empty() {
+                s.status = "Enter transcript text first"
+                return .Redraw
+            }
+            s.push_transcript(s.speaker, line)
+            s.transcript_input.clear()
+            .Redraw
+        }
+        .ToggleSpeaker => {
+            s.speaker = s.speaker.toggle()
+            s.status = "Speaker: ${s.speaker.label()}"
+            .Redraw
+        }
+        .ToggleContextTab => {
+            s.context_tab = if s.context_tab == 0 { 1 } else { 0 }
+            .Redraw
+        }
+        .ClearTranscript => {
+            if s.active_idx < s.sessions.len() {
+                s.sessions[s.active_idx].transcript = []
+                s.sessions[s.active_idx].messages = []
+            }
+            s.pending_save_sessions = true
+            s.status = "Cleared transcript and chat"
+            .Redraw
+        }
+        .ExportMarkdown => {
+            let _ = s.export_active_markdown()
+            s.pending_export = true
+            .Redraw
+        }
+        .OpenSettings => {
+            s.load_settings_inputs()
+            s.settings_open = true
+            .Redraw
+        }
+        .CloseSettings => {
+            s.settings_open = false
+            .Redraw
+        }
+        .ToggleProvider => {
+            s.cfg.set_active_key(s.api_key_input.text())
+            s.cfg.set_active_model(s.model_input.text())
+            s.cfg.active_provider = s.cfg.active_provider.next()
+            s.load_settings_inputs()
+            s.status = "Provider: ${s.cfg.active_provider.label()}"
+            .Redraw
+        }
+        .ToggleSttMode => {
+            s.cfg.stt_mode = s.cfg.stt_mode.toggle()
+            s.status = "STT: ${s.cfg.stt_mode.label()}"
+            .Redraw
+        }
+        .ChunkDec => {
+            if s.cfg.chunk_seconds > 3 {
+                s.cfg.chunk_seconds -= 1
+            }
+            .Redraw
+        }
+        .ChunkInc => {
+            if s.cfg.chunk_seconds < 15 {
+                s.cfg.chunk_seconds += 1
+            }
+            .Redraw
+        }
+        .SaveSettings => {
+            s.cfg.set_active_key(s.api_key_input.text())
+            s.cfg.set_active_model(s.model_input.text())
+            s.cfg.system_prompt = s.system_prompt_input.text().trim()
+            if s.active_idx < s.sessions.len() {
+                s.sessions[s.active_idx].context = s.notes_input.text()
+            }
+            s.cfg = move s.cfg.normalized()
+            s.settings_open = false
+            s.pending_save_config = true
+            s.status = "Settings saved (${s.cfg.active_provider.label()})"
+            .Redraw
+        }
+    }
+}
+
+/// Apply host side effects requested by `update` (persistence, Markdown export, curl AI request).
+pub fn flush_effects(mut s: AppState) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if s.pending_save_config {
+        s.pending_save_config = false
+        save_config(s.cfg) catch {
+            std.sys.IoError { .. } => s.status = "Failed to save config"
+        }
+    }
+    if s.pending_save_sessions {
+        s.pending_save_sessions = false
+        save_sessions(s.sessions) catch {
+            std.sys.IoError { .. } => s.status = "Failed to save sessions"
+        }
+    }
+    if s.pending_export {
+        s.pending_export = false
+        if s.sessions.get_view(s.active_idx) is .Some(sess) {
+            let dir = data_dir()
+            let out_path = "$dir/${sess.id}.md"
+            std.sys.Fs.make_dir_all(dir) catch {
+                std.sys.IoError { .. } => {
+                    s.status = "Export failed (mkdir)"
+                    return
+                }
+            }
+            export_session_file(sess, out_path) catch {
+                std.sys.IoError { .. } => {
+                    s.status = "Export failed"
+                    return
+                }
+            }
+            s.status = "Exported to $out_path"
+        }
+    }
+    if !s.pending_prompt.is_empty() {
+        let prompt = s.pending_prompt.clone()
+        s.pending_prompt = ""
+        let sys_prompt = s.active_system_prompt()
+        let history: Vec<MessageEntry> = if s.sessions.get_view(s.active_idx) is .Some(sess) {
+            sess.messages.clone()
+        } else {
+            []
+        }
+        let reply = ask_ai(s.cfg, sys_prompt, history, prompt, "") catch {
+            AiError { message } => {
+                s.push_message(.Error, message.clone())
+                s.status = "Request error"
+                return
+            }
+        }
+        s.push_message(.Model, reply)
+        s.status = "Ready (${s.cfg.active_provider.label()})"
+        save_sessions(s.sessions) catch {
+            std.sys.IoError { .. } => s.status = "Reply received (save failed)"
+        }
+    }
+}
+
+/// Handle global keyboard shortcuts when no widget consumed the event.
+pub fn on_key(mut s: AppState, ev: terminal.Event) -> tui.Action {
+    if ev is terminal.Event.Key { code, mods, kind } {
+        if kind != terminal.KEY_PRESS && kind != terminal.KEY_REPEAT {
+            return .None
+        }
+        if code == terminal.KEY_ESCAPE {
+            if s.settings_open {
+                return update(mut s, .CloseSettings)
+            }
+            return .None
+        }
+        if mods == 0 {
+            if code == 'q' && !s.settings_open { return .Quit }
+            if code == 's' {
+                if s.settings_open { return update(mut s, .CloseSettings) }
+                return update(mut s, .OpenSettings)
+            }
+            if !s.settings_open {
+                if code == 'n' { return update(mut s, .NewMeeting) }
+                if code == 't' { return update(mut s, .ToggleContextTab) }
+                if code == 'e' { return update(mut s, .ExportMarkdown) }
+                if code == 'c' { return update(mut s, .ClearTranscript) }
+                if code == '1' { return update(mut s, .RunQuickAction(0)) }
+                if code == '2' { return update(mut s, .RunQuickAction(1)) }
+                if code == '3' { return update(mut s, .RunQuickAction(2)) }
+                if code == '4' { return update(mut s, .RunQuickAction(3)) }
+                if code == '5' { return update(mut s, .RunQuickAction(4)) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn qa_short_label(id: str, fallback: str) -> str {
+    if id == "reply" { return "Reply" }
+    if id == "ask" { return "Follow-up" }
+    if id == "summarize" { return "Summarize" }
+    if id == "explain" { return "Explain" }
+    if id == "actions" { return "Action items" }
+    fallback.clone()
+}
+
+/// Render the full Latent 3-column workspace and optional Settings modal.
+pub fn draw(mut s: AppState, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let title = "Latent · ${s.active_session_title()}"
+    let right = "${s.cfg.active_provider.label()} · ${s.cfg.active_model()} · ${s.status}"
+
+    v.col_keyed("root", width: .Fill, height: .Fill) { mut v =>
+        tui.kit.status_bar(mut v, "header", title, right)
+
+        v.row_keyed("main", width: .Fill, height: .Fill, gap: 1) { mut v =>
+            // Left sidebar: meetings
+            tui.kit.panel(mut v, "meetings", "Meetings", tui.Box { width: .fixed(22), height: .Fill, border: .Rounded, gap: 1 }) { mut v =>
+                v.button("new-meeting", "+ New Meeting (n)", .NewMeeting, emphasis: .Primary, width: .Fill)
+                v.divider(foreground: th.border)
+                let count = s.sessions.len()
+                for i in 0..count {
+                    if s.sessions.get_view(i) is .Some(sess) {
+                        let marker = if i == s.active_idx { "▸ " } else { "  " }
+                        let label = "$marker${sess.title}"
+                        let emph = if i == s.active_idx { tui.Emphasis.Primary } else { tui.Emphasis.Secondary }
+                        v.button("sess-$i", label, .SelectMeeting(i), emphasis: emph, width: .Fill)
+                    }
+                }
+                v.spacer(.Fill, .Fill)
+                v.text("Key: ${mask_key(s.cfg.active_api_key())}", foreground: th.quiet.foreground)
+                v.text("Display: ${s.runtime.session_type}", foreground: th.quiet.foreground)
+            }
+
+            // Center panel: assistant chat, quick actions & composer
+            tui.kit.panel(mut v, "assistant", "Assistant", tui.Box { width: .Fill, height: .Fill, border: .Rounded, gap: 1 }) { mut v =>
+                let actions = quick_actions()
+                v.col_keyed("quick-actions", width: .Fill, height: .fixed(2), gap: 0) { mut v =>
+                    v.row_keyed("qa-row-1", width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+                        for i in 0..3 {
+                            if actions.get_view(i) is .Some(a) {
+                                let num = i + 1
+                                let lbl = qa_short_label(a.id, a.label)
+                                v.button("qa-$i", "[$num] $lbl", .RunQuickAction(i))
+                            }
+                        }
+                    }
+                    v.row_keyed("qa-row-2", width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+                        for i in 3..actions.len() {
+                            if actions.get_view(i) is .Some(a) {
+                                let num = i + 1
+                                let lbl = qa_short_label(a.id, a.label)
+                                v.button("qa-$i", "[$num] $lbl", .RunQuickAction(i))
+                            }
+                        }
+                    }
+                }
+                v.divider(foreground: th.border)
+                v.col_keyed("messages", width: .Fill, height: .Fill, gap: 1) { mut v =>
+                    if s.sessions.get_view(s.active_idx) is .Some(sess) {
+                        if sess.messages.len() == 0 {
+                            v.text("Ready for your meeting.", foreground: th.title.foreground, bold: true)
+                            v.text("Press 1-5 for a quick action, or type a question below.", foreground: th.quiet.foreground, wrap: true)
+                        } else {
+                            let total = sess.messages.len()
+                            let start = if total > 8 { total - 8 } else { 0 }
+                            for i in start..total {
+                                if sess.messages.get_view(i) is .Some(m) {
+                                    let (tag, fg) = match m.role {
+                                        .User => ("You", th.accent.foreground)
+                                        .Model => ("Latent", th.text.foreground)
+                                        .Error => ("Error", th.danger.foreground)
+                                    }
+                                    v.text("$tag: ${m.text}", foreground: fg, wrap: true)
+                                }
+                            }
+                        }
+                    }
+                }
+                v.divider(foreground: th.border)
+                v.row_keyed("composer", width: .Fill, height: .fixed(3), gap: 1) { mut v =>
+                    tui.text_input_themed(
+                        mut v,
+                        "prompt-input",
+                        mut s.prompt_input,
+                        "Ask Latent about the meeting...",
+                        tui.TextInputOptions { width: .Fill, height: .fixed(3), border: .Rounded },
+                    )
+                    v.button("send-btn", "Send", .SendPrompt, emphasis: .Primary)
+                }
+            }
+
+            // Right panel: transcript & meeting notes tabs
+            tui.kit.panel(mut v, "context", "Context", tui.Box { width: .fixed(32), height: .Fill, border: .Rounded, gap: 1 }) { mut v =>
+                let tab_items: Vec<tui.kit.TabItem> = [
+                    tui.kit.TabItem { label: "Transcript" }
+                    tui.kit.TabItem { label: "Notes" }
+                ]
+                tui.kit.tabs(mut v, "ctx-tabs", tab_items, s.context_tab)
+                v.row_keyed("ctx-btns", width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+                    v.button("tab-toggle", "Tab (t)", .ToggleContextTab)
+                    v.button("spk-toggle", s.speaker.label(), .ToggleSpeaker)
+                    v.button("clear-btn", "Clear (c)", .ClearTranscript)
+                }
+                v.divider(foreground: th.border)
+                if s.context_tab == 0 {
+                    v.col_keyed("transcript-list", width: .Fill, height: .Fill, gap: 1) { mut v =>
+                        if s.sessions.get_view(s.active_idx) is .Some(sess) {
+                            if sess.transcript.len() == 0 {
+                                v.text("No transcript lines yet.", foreground: th.quiet.foreground)
+                                v.text("Add a speaker line below.", foreground: th.quiet.foreground)
+                            } else {
+                                let total = sess.transcript.len()
+                                let start = if total > 10 { total - 10 } else { 0 }
+                                for i in start..total {
+                                    if sess.transcript.get_view(i) is .Some(entry) {
+                                        v.text("${entry.speaker.label()}: ${entry.text}", wrap: true)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    v.row_keyed("tr-add", width: .Fill, height: .fixed(3), gap: 1) { mut v =>
+                        tui.text_input_themed(
+                            mut v,
+                            "transcript-input",
+                            mut s.transcript_input,
+                            "Add ${s.speaker.label()} line...",
+                            tui.TextInputOptions { width: .Fill, height: .fixed(3), border: .Rounded },
+                        )
+                        v.button("tr-add-btn", "Add", .AddTranscript)
+                    }
+                } else {
+                    v.text("Meeting agenda & notes:", foreground: th.quiet.foreground)
+                    tui.text_input_themed(
+                        mut v,
+                        "notes-input",
+                        mut s.notes_input,
+                        "Agenda, participants, goals...",
+                        tui.TextInputOptions { width: .Fill, height: .fixed(3), border: .Rounded },
+                    )
+                    v.spacer(.Fill, .Fill)
+                    v.button("export-btn", "Export Markdown (e)", .ExportMarkdown, width: .Fill)
+                }
+            }
+        }
+
+        let hints: Vec<tui.kit.KeyHint> = [
+            tui.kit.KeyHint { key: "s", label: "Settings" }
+            tui.kit.KeyHint { key: "n", label: "New" }
+            tui.kit.KeyHint { key: "t", label: "Tab" }
+            tui.kit.KeyHint { key: "e", label: "Export" }
+            tui.kit.KeyHint { key: "c", label: "Clear" }
+            tui.kit.KeyHint { key: "1-5", label: "Actions" }
+            tui.kit.KeyHint { key: "q", label: "Quit" }
+        ]
+        tui.kit.key_hints(mut v, "hints", hints)
+    }
+
+    if s.settings_open {
+        tui.kit.modal(
+            mut v,
+            "settings-modal",
+            "Latent Settings",
+            tui.Overlay { width: .fixed(64), height: .fixed(22), gap: 1, padding: tui.Insets.x(1) },
+        ) { mut v =>
+            v.row_keyed("set-prov", width: .Fill, height: .fixed(1), gap: 2) { mut v =>
+                v.text("Provider: ${s.cfg.active_provider.label()}", bold: true)
+                v.button("prov-toggle", "Switch Provider", .ToggleProvider)
+            }
+            v.text("API Key (${mask_key(s.api_key_input.text())}):", foreground: th.quiet.foreground)
+            tui.text_input_themed(
+                mut v,
+                "api-key-input",
+                mut s.api_key_input,
+                "Enter API key...",
+                tui.TextInputOptions { width: .Fill, height: .fixed(3), border: .Rounded },
+            )
+            v.text("Model ID:", foreground: th.quiet.foreground)
+            tui.text_input_themed(
+                mut v,
+                "model-input",
+                mut s.model_input,
+                s.cfg.active_provider.default_model(),
+                tui.TextInputOptions { width: .Fill, height: .fixed(3), border: .Rounded },
+            )
+            v.row_keyed("set-stt", width: .Fill, height: .fixed(1), gap: 2) { mut v =>
+                v.text("STT: ${s.cfg.stt_mode.label()}")
+                v.button("stt-toggle", "Toggle STT", .ToggleSttMode)
+            }
+            v.row_keyed("set-chunk", width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+                v.text("Chunk interval: ${s.cfg.chunk_seconds}s")
+                v.button("chunk-dec", "-", .ChunkDec)
+                v.button("chunk-inc", "+", .ChunkInc)
+            }
+            v.divider(foreground: th.border)
+            v.text("Linux: os=${s.runtime.os_name} session=${s.runtime.session_type} pactl=${bool_badge(s.runtime.pactl_available)} parec=${bool_badge(s.runtime.parec_available)}", foreground: th.quiet.foreground)
+            v.text("Tools: whisper=${opt_label(s.runtime.whisper_bin)} capture=${opt_label(s.runtime.capture_tool)}", foreground: th.quiet.foreground)
+            v.row_keyed("set-actions", width: .Fill, height: .fixed(1), gap: 2) { mut v =>
+                v.spacer(.Fill, .fixed(1))
+                v.button("set-cancel", "Close (Esc)", .CloseSettings)
+                v.button("set-save", "Save Settings", .SaveSettings, emphasis: .Primary)
+            }
+        }
+    }
+}

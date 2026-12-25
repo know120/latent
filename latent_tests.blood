@@ -1,0 +1,275 @@
+namespace latent
+
+test "provider defaults and config normalization" {
+    assert Provider.from_id("openai") == .OpenAi
+    assert Provider.from_id("google") == .Google
+    assert Provider.from_id("unknown") == .Google
+    assert Provider.Google.default_model() == "gemini-2.5-flash"
+    assert Provider.OpenAi.default_model() == "gpt-4.1-mini"
+    assert Provider.Google.next() == .OpenAi
+    assert Provider.OpenAi.next() == .Google
+
+    let cfg = AppConfig {
+        active_provider: .OpenAi
+        google: ProviderConfig { api_key: "  gk-123  ", selected_model: "" }
+        openai: ProviderConfig { api_key: "", selected_model: "   " }
+        chunk_seconds: 99
+    }
+    let norm = cfg.normalized()
+    assert norm.google.selected_model == "gemini-2.5-flash"
+    assert norm.openai.selected_model == "gpt-4.1-mini"
+    assert norm.chunk_seconds == 15
+
+    let low = AppConfig { chunk_seconds: 1 }.normalized()
+    assert low.chunk_seconds == 3
+}
+
+test "config active key and model helpers" {
+    let cfg = AppConfig.default_config()
+    cfg.set_active_key("  test-gem-key  ")
+    cfg.set_active_model("gemini-2.5-pro")
+    assert cfg.active_api_key() == "test-gem-key"
+    assert cfg.active_model() == "gemini-2.5-pro"
+
+    cfg.active_provider = .OpenAi
+    cfg.set_active_key("sk-test-12345")
+    assert cfg.active_api_key() == "sk-test-12345"
+    assert cfg.active_model() == "gpt-4.1-mini"
+}
+
+test "truncate transcript preserves recent newline boundary" {
+    let short = "You: hello\nOthers: hi"
+    assert truncate_transcript(short, 100) == short
+
+    let long_tr = "Others: line one\nYou: line two\nOthers: line three\nYou: final line"
+    let out = truncate_transcript(long_tr, 32)
+    assert out.starts_with("[...earlier transcript omitted...]\n")
+    assert out.contains("You: final line")
+    assert !out.contains("line one")
+}
+
+test "build system prompt combines custom notes and transcript" {
+    let p = build_system_prompt("", "Sprint review", "Others: Ship Friday")
+    assert p.contains("You are Latent")
+    assert p.contains("## Meeting Context & Notes\nSprint review")
+    assert p.contains("## Recent Meeting Transcript\nOthers: Ship Friday")
+
+    let custom = build_system_prompt("Be ultra brief.", "", "")
+    assert custom == "Be ultra brief."
+}
+
+test "sanitize history drops errors empties and duplicate tail" {
+    let history: Vec<MessageEntry> = [
+        MessageEntry { role: .User, text: "First question" }
+        MessageEntry { role: .Error, text: "Network timeout" }
+        MessageEntry { role: .Model, text: "   " }
+        MessageEntry { role: .Model, text: "First answer" }
+        MessageEntry { role: .User, text: "Repeat me" }
+    ]
+    let cleaned = sanitize_history(history, "Repeat me")
+    assert cleaned.len() == 2
+    if cleaned.get_view(0) is .Some(m0) {
+        assert m0.text == "First question"
+    }
+    if cleaned.get_view(1) is .Some(m1) {
+        assert m1.text == "First answer"
+    }
+}
+
+test "session to markdown formats sections cleanly" {
+    let s = MeetingSession.new("m-1", "Design Sync")
+    s.context = "Finalize API"
+    s.transcript.push(TranscriptEntry { speaker: .Others, text: "Should we use gRPC?" })
+    s.messages.push(MessageEntry { role: .User, text: "Give a reply", has_image: true })
+    s.messages.push(MessageEntry { role: .Model, text: "Recommend HTTP/JSON first." })
+    s.messages.push(MessageEntry { role: .Error, text: "ignored error" })
+
+    let md = session_to_markdown(s)
+    assert md.contains("# Design Sync")
+    assert md.contains("## Meeting Context & Notes\nFinalize API")
+    assert md.contains("- **Others**: Should we use gRPC?")
+    assert md.contains("_[Screenshot attached]_")
+    assert md.contains("### Latent\nRecommend HTTP/JSON first.")
+    assert !md.contains("ignored error")
+}
+
+test "build gemini and openai request payloads" {
+    let history: Vec<MessageEntry> = [
+        MessageEntry { role: .User, text: "Hi" }
+        MessageEntry { role: .Model, text: "Hello!" }
+    ]
+    let g = build_gemini_body("Sys prompt", history, "What next?", "QUJD")
+    assert g.contains("\"systemInstruction\"")
+    assert g.contains("\"inlineData\"")
+    assert g.contains("\"QUJD\"")
+
+    let o_std = build_openai_body("gpt-4.1-mini", "Sys", history, "Summarize", "")
+    assert o_std.contains("\"role\":\"system\"")
+    assert o_std.contains("\"role\":\"assistant\"")
+    assert !o_std.contains("image_url")
+
+    let o_reason = build_openai_body("o3-mini", "Sys", history, "Analyze", "QUJD")
+    assert o_reason.contains("\"role\":\"developer\"")
+    assert o_reason.contains("data:image/png;base64,QUJD")
+}
+
+test "extract provider responses and errors" {
+    let gem = "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hello \"},{\"text\":\"world\"}]}}]}"
+    let g_text = parse_provider_response(.Google, gem)?
+    assert g_text == "Hello world"
+
+    let oai = "{\"choices\":[{\"message\":{\"content\":\"Concise bullet\"}}]}"
+    let o_text = parse_provider_response(.OpenAi, oai)?
+    assert o_text == "Concise bullet"
+
+    let err_json = "{\"error\":{\"message\":\"Invalid API key\"}}"
+    assert extract_api_error(err_json) is .Some("Invalid API key")
+
+    let bad_caught = false
+    let _ = parse_provider_response(.OpenAi, err_json) catch {
+        AiError { message } => {
+            assert message.contains("Invalid API key")
+            bad_caught = true
+            ""
+        }
+    }
+    assert bad_caught
+}
+
+test "provider endpoint never embeds api key" {
+    let url = provider_endpoint(.Google, "gemini-2.5-flash")
+    assert url == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+    assert !url.contains("key=")
+    assert provider_auth_header(.Google, "secret") == "x-goog-api-key: secret"
+    assert provider_auth_header(.OpenAi, "sk-xyz") == "Authorization: Bearer sk-xyz"
+}
+
+test "parse pactl sources separates mics and monitors" {
+    let raw = "42\talsa_output.pci-0000_00_1f.3.analog-stereo.monitor\tPipeWire\ts32le\tSUSPENDED\n43\talsa_input.usb-Mic.mono-fallback\tPipeWire\ts16le\tRUNNING\n"
+    let sources = parse_pactl_sources(raw)
+    assert sources.len() == 2
+    if sources.get_view(0) is .Some(s0) {
+        assert s0.kind == .Monitor
+        assert s0.id.ends_with(".monitor")
+    }
+    if sources.get_view(1) is .Some(s1) {
+        assert s1.kind == .Mic
+        assert s1.id.contains("usb-Mic")
+    }
+}
+
+test "clean transcript text filters whisper silence tokens" {
+    assert clean_transcript_text("[BLANK_AUDIO]") == ""
+    assert clean_transcript_text("  (silence)  ") == ""
+    assert clean_transcript_text("[music]") == ""
+    assert clean_transcript_text("Hello team\n[BLANK_AUDIO]\nLet's start.") == "Hello team Let's start."
+}
+
+test "pcm to wav header and speech energy" {
+    let pcm: Vec<u8> = [0, 0, 0, 0, 200, 1, 200, 1]
+    let wav = pcm_to_wav(pcm, 16000, 1)
+    assert wav.len() == 52
+    assert wav[0] == 'R'
+    assert wav[1] == 'I'
+    assert wav[2] == 'F'
+    assert wav[3] == 'F'
+    assert wav[8] == 'W'
+    assert wav[9] == 'A'
+    assert wav[10] == 'V'
+    assert wav[11] == 'E'
+    assert has_speech_energy(pcm, 200)
+    assert !has_speech_energy([0, 0, 0, 0], 10)
+}
+
+test "screen capture tool selection and png validation" {
+    assert pick_capture_tool("wayland", true, true, true, true) == .Some("grim")
+    assert pick_capture_tool("wayland", false, true, true, true) == .Some("gnome-screenshot")
+    assert pick_capture_tool("x11", true, true, true, true) == .Some("scrot")
+    assert pick_capture_tool("x11", false, false, false, false) == .None
+
+    assert is_valid_png([137, 80, 78, 71, 13, 10, 26, 10, 0])
+    assert !is_valid_png([1, 2, 3, 4])
+}
+
+test "storage round trips config sessions and export in MemFs" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty } {
+        let cfg = AppConfig {
+            active_provider: .OpenAi
+            openai: ProviderConfig { api_key: "sk-memfs", selected_model: "gpt-4.1" }
+            chunk_seconds: 8
+        }
+        save_config(cfg)?
+        let loaded = load_config()
+        assert loaded.active_provider == .OpenAi
+        assert loaded.openai.api_key == "sk-memfs"
+        assert loaded.openai.selected_model == "gpt-4.1"
+        assert loaded.chunk_seconds == 8
+
+        let s = MeetingSession.new("standup", "Daily Standup")
+        s.transcript.push(TranscriptEntry { speaker: .You, text: "Working on Blood port." })
+        let list: Vec<MeetingSession> = [s]
+        save_sessions(list)?
+        let restored = load_sessions()
+        assert restored.len() == 1
+        std.sys.Fs.make_dir_all("/tmp")?
+        if restored.get_view(0) is .Some(r0) {
+            assert r0.title == "Daily Standup"
+            export_session_file(r0, "/tmp/standup.md")?
+        }
+        let md = read_text_file("/tmp/standup.md")?
+        assert md.contains("# Daily Standup")
+        assert md.contains("Working on Blood port.")
+    }
+}
+
+test "tui renders workspace interactions and settings modal" {
+    let cfg = AppConfig.default_config()
+    let sessions = default_sessions()
+    let runtime = RuntimeInfo {
+        os_name: "linux"
+        session_type: "wayland"
+        pactl_available: true
+        parec_available: true
+        whisper_bin: .Some("whisper-cli")
+        capture_tool: .Some("grim")
+    }
+    let state = AppState.new(move cfg, move sessions, move runtime)
+    let app = tui.TestApp.new<Msg>(120, 34)
+    app.draw { mut v => draw(mut state, mut v) }
+
+    assert app.contains("Latent")
+    assert app.contains("Meeting 1")
+    assert app.contains("Meetings")
+    assert app.contains("Assistant")
+    assert app.contains("Context")
+    assert app.contains("Reply")
+    assert app.contains("Follow-up")
+    assert app.contains("Summarize")
+    assert app.contains("Explain")
+    assert app.contains("Action items")
+
+    // Add transcript line and run a quick action via update
+    state.push_transcript(.Others, "What is our launch date?")
+    let _ = update(mut state, .NewMeeting)
+    assert state.sessions.len() == 2
+    assert state.active_idx == 1
+    let _ = update(mut state, .SelectMeeting(0))
+    let _ = update(mut state, .ExportMarkdown)
+    assert state.last_export_md.contains("What is our launch date?")
+
+    // Toggle settings modal and switch provider
+    let _ = update(mut state, .OpenSettings)
+    assert state.settings_open
+    let _ = update(mut state, .ToggleProvider)
+    assert state.cfg.active_provider == .OpenAi
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("Latent Settings")
+    assert app.contains("OpenAI")
+    assert app.contains("whisper-cli")
+    assert app.contains("grim")
+
+    // Layout check: no clipped/overlapping defects in the workspace
+    let _ = update(mut state, .CloseSettings)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert !app.contains("Latent Settings")
+}

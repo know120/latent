@@ -1,0 +1,139 @@
+namespace latent
+
+/// Error returned by AI provider requests.
+pub struct AiError {
+    pub message: str
+}
+
+/// Build the provider endpoint URL without embedding API keys in query strings.
+pub fn provider_endpoint(provider: Provider, model: str) -> str {
+    let m = model.trim()
+    match provider {
+        .Google => "https://generativelanguage.googleapis.com/v1beta/models/$m:generateContent"
+        .OpenAi => "https://api.openai.com/v1/chat/completions"
+    }
+}
+
+/// Build the HTTP auth header line for curl's `-H @file` input (keeps secrets out of argv).
+pub fn provider_auth_header(provider: Provider, api_key: str) -> str {
+    let k = api_key.trim()
+    match provider {
+        .Google => "x-goog-api-key: $k"
+        .OpenAi => "Authorization: Bearer $k"
+    }
+}
+
+/// Resolve a temp directory for transient curl request/header files.
+priv fn temp_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("TMPDIR") is .Some(t) {
+        let trimmed = t.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    "/tmp"
+}
+
+/// Best-effort removal of a temporary file.
+priv fn cleanup_file(path: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.remove(path) catch {
+        std.sys.IoError { .. } => return
+    }
+}
+
+/// Extract an error message from a JSON API error response (`{"error":{"message":"..."}}`).
+pub fn extract_api_error(json_str: str) -> Option<str> {
+    let root = std.json.Cursor.new(std.bytes.of_str(json_str))
+    let err_obj = root.field("error") catch { std.json.Bad { .. } => return .None }
+    let msg = err_obj.field("message") catch { std.json.Bad { .. } => return .None }
+    let text = msg.as_str() catch { std.json.Bad { .. } => return .None }
+    if text.trim().is_empty() { .None } else { .Some(text) }
+}
+
+/// Parse an AI response JSON body for the given provider.
+pub fn parse_provider_response(provider: Provider, body: str) -> str fails { AiError } {
+    if extract_api_error(body) is .Some(api_err) {
+        fail AiError { message: "API error: $api_err" }
+    }
+    let text = match provider {
+        .Google => extract_gemini_text(body) catch {
+            std.json.Bad { .. } => fail AiError { message: "Failed to parse Gemini JSON response" }
+        }
+        .OpenAi => extract_openai_text(body) catch {
+            std.json.Bad { .. } => fail AiError { message: "Failed to parse OpenAI JSON response" }
+        }
+    }
+    if text.trim().is_empty() {
+        fail AiError { message: "Provider returned an empty response" }
+    }
+    move text
+}
+
+/// Call the active AI provider over HTTPS via system `curl` (avoiding unaudited pre-alpha TLS).
+/// Request JSON and auth headers are passed via temp files so neither payload nor API key appears in argv.
+pub fn ask_ai(
+    cfg: AppConfig,
+    system_prompt: str,
+    history: Vec<MessageEntry>,
+    user_message: str,
+    image_b64: str,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { AiError } {
+    let api_key = cfg.active_api_key()
+    if api_key.trim().is_empty() {
+        let name = cfg.active_provider.label()
+        fail AiError { message: "No API key configured for $name. Open Settings (s) to add one." }
+    }
+    if !command_exists("curl") {
+        fail AiError { message: "curl is required for HTTPS requests (install curl and retry)" }
+    }
+
+    let model = cfg.active_model()
+    let endpoint = provider_endpoint(cfg.active_provider, model)
+    let payload = match cfg.active_provider {
+        .Google => build_gemini_body(system_prompt, history, user_message, image_b64)
+        .OpenAi => build_openai_body(model, system_prompt, history, user_message, image_b64)
+    }
+
+    let scratch = temp_dir()
+    let run_dir = "$scratch/latent-req"
+    std.sys.Fs.create_dir_mode(run_dir, 448) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.make_dir_all(run_dir) catch {
+                std.sys.IoError { .. } => fail AiError { message: "Failed to create temp directory for request" }
+            }
+        }
+    }
+    let body_path = "$run_dir/body.json"
+    let hdr_path = "$run_dir/auth.hdr"
+    defer cleanup_file(body_path)
+    defer cleanup_file(hdr_path)
+
+    write_text_file(body_path, payload) catch {
+        std.sys.IoError { .. } => fail AiError { message: "Failed to write request body temp file" }
+    }
+    let auth_line = provider_auth_header(cfg.active_provider, api_key)
+    write_text_file(hdr_path, auth_line) catch {
+        std.sys.IoError { .. } => fail AiError { message: "Failed to write auth header temp file" }
+    }
+
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-sS")
+    std.sys.arg(mut cmd, "-X")
+    std.sys.arg(mut cmd, "POST")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "60")
+    std.sys.arg(mut cmd, "-H")
+    std.sys.arg(mut cmd, "Content-Type: application/json")
+    std.sys.arg(mut cmd, "-H")
+    std.sys.arg(mut cmd, "@$hdr_path")
+    std.sys.arg(mut cmd, "--data-binary")
+    std.sys.arg(mut cmd, "@$body_path")
+    std.sys.arg(mut cmd, endpoint)
+    std.sys.timeout(mut cmd, 65_000_000_000)
+
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail AiError { message: "Failed to execute curl" }
+        std.sys.Nonzero { .. } => fail AiError { message: "curl request failed (check network and endpoint)" }
+    }
+    parse_provider_response(cfg.active_provider, out.stdout)?
+}
