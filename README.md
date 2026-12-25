@@ -41,12 +41,19 @@ On Linux without those desktop dev packages installed, `blood test` still runs h
 
 ## Build & Run
 
+> **Temporary `vendor/` workaround (Blood `v0.0.23`):** Blood `v0.0.23` passes `-fno-gnu-inline-asm` when compiling C sources for external dependencies, which breaks `pkg/ui`'s Linux `UI_LINUX_DEP_LIB(...)` `__asm__(".section .deplibs,...")` macro. Until this is fixed upstream in `anomalyco/blood`, `workspace.blood` points to a locally vendored, patched copy of the `ui`/`tui` dependency closure under `vendor/` (kept out of git). Once addressed in a future Blood release, delete `vendor/` and `workspace.blood`, restore `source: .Blood` (with `allow_callbacks: ["blood_ui_live_relayout_cb"]` and the `tui`/`terminal` grant) in `package.blood`, and run `blood pkg lock`.
+
 ```bash
 export PATH="$HOME/.blood/bin:$PATH"
 blood pkg lock
 blood check
 blood test
 blood build latent.main -o ./latent-bin
+
+# On Linux, if wgpu-native v29 is installed in a custom prefix (e.g. ~/.local/wgpu-native),
+# pass a Clang wrapper via BLOOD_CC (see vendor/ui/README.md):
+BLOOD_CC="$HOME/.local/bin/wgpu-cc" blood build latent.main -o ./latent-bin
+BLOOD_CC="$HOME/.local/bin/wgpu-cc" blood test -k latent.
 
 # Native desktop window (default)
 ./latent-bin
